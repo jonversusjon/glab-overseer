@@ -986,6 +986,18 @@ def profiled_review_state(root, plan_id, unit, plan=None, review_mod=None):
     blocking = [f for f in findings if f["severity"] == "blocking"]
     if rd["verdict"] == "PASS" and not blocking:
         return {"state": "ELIGIBLE", "reasons": [], "orchestrator_decision": False}
+    if review_role == "audit":
+        if blocking:
+            return no(
+                "round r%d release audit has %d blocking finding(s) (verdict %s); "
+                "a fresh independent audit PASS with zero blocking findings is required"
+                % (R, len(blocking), rd["verdict"])
+            )
+        return no(
+            "round r%d release audit verdict is %s; "
+            "a fresh independent audit PASS with zero blocking findings is required"
+            % (R, rd["verdict"])
+        )
     try:
         disp = review_mod._obj(os.path.join(rdir, "dispositions.json"))
     except review_mod.ReviewError as e:
