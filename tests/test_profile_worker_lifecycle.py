@@ -81,7 +81,7 @@ def _write_fake_agy(bin_dir, log_path, route, *, mode="preflight_ok_gen_fail"):
         "    sys.exit(1)\n"
         "args = sys.argv[1:]\n"
         "if args == ['--version']:\n"
-        "    print(f'agy {VERSION}')\n"
+        "    print(VERSION)\n"
         "    sys.exit(0)\n"
         "if args == ['models']:\n"
         "    print(f'{MODEL}\\t{LABEL}')\n"
