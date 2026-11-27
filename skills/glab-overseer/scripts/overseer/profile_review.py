@@ -1032,18 +1032,43 @@ def profiled_review_state(root, plan_id, unit, plan=None, review_mod=None):
         disp = review_mod._obj(os.path.join(rdir, "dispositions.json"))
     except review_mod.ReviewError as e:
         return no(str(e))
-    if not disp or disp.get("candidate") not in eq:
+    cand = disp.get("candidate") if disp else None
+    if not disp or not isinstance(cand, str) or cand not in eq:
         return no("round r%d has findings without dispositions bound to the current candidate" % R)
+    rnd = disp.get("round")
+    if isinstance(rnd, bool) or not isinstance(rnd, int) or rnd != R:
+        return no("round r%d has dispositions with invalid round" % R)
+    dmap = disp.get("dispositions")
+    if not isinstance(dmap, dict):
+        return no("round r%d has missing or malformed dispositions map" % R)
+    fids = {f["id"] for f in findings}
+    unknown = [k for k in dmap if k not in fids]
+    if unknown:
+        return no("round r%d dispositions contain unknown findings: %s" % (R, ", ".join(sorted(map(str, unknown)))))
     reasons = []
     for f in findings:
-        d = disp["dispositions"].get(f["id"])
+        d = dmap.get(f["id"])
         if d is None:
             reasons.append("finding %s has no disposition" % f["id"])
-        elif f["severity"] == "blocking":
-            if d["ruling"] in ("inconclusive", "blocked"):
-                reasons.append("blocking finding %s is %s" % (f["id"], d["ruling"]))
-            elif d["ruling"] == "fixed":
+            continue
+        if not isinstance(d, dict) or set(d) != {"ruling", "evidence", "note"}:
+            reasons.append("finding %s has malformed disposition" % f["id"])
+            continue
+        ruling, ev, note = d["ruling"], d["evidence"], d["note"]
+        if (not isinstance(ruling, str) or ruling not in review_mod.RULINGS
+                or not isinstance(ev, list) or not all(isinstance(e, str) for e in ev)
+                or not isinstance(note, str)):
+            reasons.append("finding %s has malformed disposition" % f["id"])
+            continue
+        if f["severity"] == "blocking":
+            if ruling in ("inconclusive", "blocked"):
+                reasons.append("blocking finding %s is %s" % (f["id"], ruling))
+            elif ruling == "fixed":
                 reasons.append("blocking finding %s is ruled fixed; the fix must be reviewed in a later round" % f["id"])
-            elif not d["evidence"] or not all(review_mod._evidence_ok(adir, e) for e in d["evidence"]):
+            elif not ev or not all(review_mod._evidence_ok(adir, e) for e in ev):
                 reasons.append("blocking finding %s lacks existing evidence" % f["id"])
-    return {"state": "NOT_ELIGIBLE" if reasons else "ELIGIBLE", "reasons": reasons, "orchestrator_decision": False}
+        elif not all(review_mod._evidence_ok(adir, e) for e in ev):
+            reasons.append("finding %s lacks existing evidence" % f["id"])
+    if reasons:
+        return no(*reasons)
+    return {"state": "ELIGIBLE", "reasons": [], "orchestrator_decision": False}
