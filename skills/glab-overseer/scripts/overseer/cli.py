@@ -189,9 +189,12 @@ def main(argv=None):
         ap.error("unrecognized arguments: %s" % " ".join(extra))
     try:
         with profile.use_profile(args.routing_profile):
-            if (args.command == "models" and not profile.active_profile()
-                    and not args.host and getattr(args, "role", None) is None):
-                ap.error("the following arguments are required: --host")
+            if not profile.active_profile():
+                if (args.command in ("models", "survey", "probe-transport")
+                        and getattr(args, "role", None) is not None):
+                    ap.error("--role is only supported when a routing profile is active")
+                if args.command == "models" and not args.host:
+                    ap.error("the following arguments are required: --host")
             try:
                 return cmd["run"](args)
             except (store.LockHeld, store.LockAlive, store.UnlockBusy) as e:

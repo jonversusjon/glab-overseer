@@ -103,7 +103,7 @@ def collect(root, base=None, probe_auth=False, timeout=QUERY_TIMEOUT):
     for t in tool_names:
         if t not in found:
             tools[t] = {"found": False, "path": None, "version": None}
-        elif slurm_off and t in SLURM_TOOLS:
+        elif (slurm_off and t in SLURM_TOOLS) or (active and t == "agy"):
             tools[t] = {"found": True, "path": found[t], "version": None}
         else:
             tools[t] = {"found": True, "path": found[t], "version": _version(found[t], senv, timeout)}
