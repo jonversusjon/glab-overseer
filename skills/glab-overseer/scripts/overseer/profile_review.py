@@ -178,6 +178,12 @@ def resolve_profiled_unit(root, plan_id, unit, plan=None, review_mod=None):
         raise err_cls(str(e)) from None
     if route.harness != "agy":
         raise err_cls("review_role %r does not resolve to strict agy harness" % review_role)
+    try:
+        author_route = routes.resolve(author_role)
+    except ValueError as e:
+        raise err_cls(str(e)) from None
+    if author_route.harness != "agy":
+        raise err_cls("author_role %r does not resolve to strict agy harness" % author_role)
     return {
         "plan": plan,
         "unit": approved_unit,
@@ -185,59 +191,251 @@ def resolve_profiled_unit(root, plan_id, unit, plan=None, review_mod=None):
         "review_role": review_role,
         "author_role": author_role,
         "route": route,
+        "author_route": author_route,
     }
 
 
-def verified_author_sessions(root, plan_id, unit_id, attempt):
+def _validate_selected(route, sel):
+    if not isinstance(sel, dict):
+        return "model_mismatch", "selected route metadata is missing"
+    if (sel.get("harness") != route.harness
+            or sel.get("model") != route.model
+            or sel.get("effort") != route.effort):
+        return "model_mismatch", "selected model or effort does not match bound route"
+    raw_label = sel.get("model_label")
+    if (not isinstance(raw_label, str) or _CTRL_RE.search(raw_label)
+            or not profile_transport.matches_display_name(raw_label, route.effort, model_slug=route.model)):
+        return "model_mismatch", "selected model_label failed verification"
+    for field in ("executable", "version", "quota_group"):
+        if not _sanitize_observed_str(sel.get(field)):
+            return "model_mismatch", "selected %s metadata is missing" % field
+    return None, None
+
+
+def _validate_route_evidence(role, route, req, sel, obs, sid, cid):
+    if (not isinstance(req, dict) or req.get("role") != role
+            or req.get("harness") != route.harness
+            or req.get("model") != route.model
+            or req.get("effort") != route.effort):
+        return "model_mismatch", "requested route metadata failed verification"
+    sel_err, sel_msg = _validate_selected(route, sel)
+    if sel_err is not None:
+        return sel_err, sel_msg
+    if not isinstance(obs, dict):
+        return "unverified_identity", "observed metadata is missing"
+    for field in ("init_model", "planner_model", "response_model", "display_name"):
+        val = obs.get(field)
+        if not isinstance(val, str) or not val.strip() or _CTRL_RE.search(val):
+            return "unverified_identity", "missing or invalid observed field: %s" % field
+    if obs["init_model"] != route.model:
+        return "model_mismatch", "observed init_model mismatch"
+    if obs["planner_model"] != route.model:
+        return "model_mismatch", "observed planner_model mismatch"
+    allowed_response = profile_transport.expected_response_models(route.model, route.effort)
+    if obs["response_model"] not in allowed_response:
+        return "model_mismatch", "observed response_model mismatch"
+    if not profile_transport.matches_display_name(
+            obs["display_name"], route.effort,
+            expected_label=sel["model_label"], model_slug=route.model):
+        return "model_mismatch", "observed display_name mismatch"
+    if (obs.get("agent") != profile_transport.STRICT_AGENT_NAME
+            or obs.get("permission_mode") != profile_transport.STRICT_PERMISSION_MODE
+            or obs.get("used_tools") is not False
+            or obs.get("used_subagents") is not False
+            or obs.get("used_alternate") is not False):
+        return "policy_violation", "observed strict tool or agent policy failed verification"
+    tool_steps = obs.get("tool_steps")
+    if isinstance(tool_steps, bool) or not isinstance(tool_steps, int) or tool_steps != 0:
+        return "policy_violation", "observed tool_steps failed verification"
+    num_turns = obs.get("num_turns")
+    if isinstance(num_turns, bool) or not isinstance(num_turns, int) or num_turns != 1:
+        return "bad_session", "observed num_turns failed verification"
+    if not isinstance(sid, str) or not profile_transport.is_canonical_uuid(sid):
+        return "bad_session", "session_id failed canonical session verification"
+    if not isinstance(cid, str) or not profile_transport.is_canonical_uuid(cid):
+        return "bad_session", "conversation_id failed canonical session verification"
+    if not hmac.compare_digest(sid.encode("utf-8"), cid.encode("utf-8")):
+        return "bad_session", "session_id and conversation_id mismatch"
+    return None, None
+
+
+def _resolve_author_binding(root, plan_id, unit_id, ident=None, author_role=None, author_route=None):
+    if ident is not None and author_role is not None and author_route is not None:
+        return ident, author_role, author_route, None
+    try:
+        plan = approval.effective_plan(root, plan_id)
+    except Exception as e:
+        return None, None, None, _sanitize_msg(str(e)) or "unable to load approved effective_plan"
+    if not isinstance(plan, dict) or not isinstance(plan.get("units"), list):
+        return None, None, None, "approved effective_plan is malformed"
+    matches = [u for u in plan["units"] if isinstance(u, dict) and u.get("id") == unit_id]
+    if len(matches) != 1:
+        return None, None, None, "unit %s is missing or duplicated in approved effective_plan" % unit_id
+    try:
+        prof = resolve_profiled_unit(root, plan_id, matches[0], plan=plan)
+    except (X.ExecutionError, ValueError) as e:
+        return None, None, None, str(e)
+    if prof is None:
+        return None, None, None, "routing profile is not active"
+    return prof["identity"], prof["author_role"], prof["author_route"], None
+
+
+def _validate_author_checkpoint(ps, chk, inv_path, plan_id, unit_id, attempt, inv_kind,
+                                ident, author_role, author_route, ok_flag, sid):
+    if not isinstance(chk, dict):
+        return "missing or invalid checkpoint in profile_state.json for %s invocation in attempt %d" % (inv_kind, attempt)
+    if "version" in chk and (isinstance(chk["version"], bool) or chk["version"] != 1):
+        return "profile_state.json checkpoint has invalid version in attempt %d" % attempt
+    if (chk.get("profile") != ident["profile"]
+            or chk.get("plan_id") != plan_id
+            or chk.get("unit_id") != unit_id
+            or isinstance(chk.get("attempt"), bool) or chk.get("attempt") != attempt
+            or chk.get("kind") != inv_kind
+            or chk.get("role") != author_role
+            or chk.get("harness") != author_route.harness
+            or chk.get("model") != author_route.model
+            or chk.get("effort") != author_route.effort
+            or chk.get("same_route_only") is not True
+            or chk.get("fallback_allowed") is not False
+            or not _finite_number(chk.get("elapsed_seconds"))
+            or not isinstance(chk.get("time"), str) or not chk["time"].strip()):
+        return "profile_state.json checkpoint identity mismatch for %s invocation in attempt %d" % (inv_kind, attempt)
+    chk_sid = chk.get("session_id")
+    if ok_flag:
+        if (chk.get("state") != "completed"
+                or chk.get("retry_same_route") is not False
+                or chk.get("category") is not None
+                or chk.get("outcome") != "success"
+                or chk.get("reason") is not None):
+            return "profile_state.json checkpoint is not in completed state for %s invocation in attempt %d" % (inv_kind, attempt)
+        if not isinstance(chk_sid, str) or not hmac.compare_digest(chk_sid.encode("utf-8"), sid.encode("utf-8")):
+            return "profile_state.json checkpoint session_id mismatch for %s invocation in attempt %d" % (inv_kind, attempt)
+    else:
+        if (chk.get("state") != "failed"
+                or not isinstance(chk.get("retry_same_route"), bool)
+                or chk.get("category") != ps.get("category")
+                or chk.get("outcome") != ps.get("outcome")):
+            return "profile_state.json checkpoint is not a valid failed checkpoint for %s invocation in attempt %d" % (inv_kind, attempt)
+        if sid is None:
+            if chk_sid is not None:
+                return "profile_state.json checkpoint session_id mismatch for failed %s invocation in attempt %d" % (inv_kind, attempt)
+        elif not isinstance(chk_sid, str) or not hmac.compare_digest(chk_sid.encode("utf-8"), sid.encode("utf-8")):
+            return "profile_state.json checkpoint session_id mismatch for failed %s invocation in attempt %d" % (inv_kind, attempt)
+    cp_path = os.path.join(inv_path, "checkpoint.json")
+    if os.path.lexists(cp_path):
+        if os.path.islink(cp_path):
+            return "checkpoint.json must not be a symlink for %s invocation in attempt %d" % (inv_kind, attempt)
+        cp_disk = X._load(cp_path)
+        if cp_disk is X.BAD or not isinstance(cp_disk, dict) or cp_disk != chk:
+            return "checkpoint.json is unreadable or inconsistent with profile_state.json in attempt %d" % attempt
+    return None
+
+
+def verified_author_sessions(root, plan_id, unit_id, attempt, ident=None, author_role=None, author_route=None):
     """Return (set_of_session_ids, None) or (None, error_reason) from attempt's author/fixer profile_state.json."""
+    ident, author_role, author_route, bind_err = _resolve_author_binding(
+        root, plan_id, unit_id, ident=ident, author_role=author_role, author_route=author_route,
+    )
+    if bind_err is not None:
+        return None, bind_err
     invs = [i for i in X.iter_invocations(root, plan_id, unit_id)
             if i.get("attempt") == attempt and i.get("kind") in ("author", "fixer")]
     if not invs:
         return None, "no author or fixer invocation found for attempt %d" % attempt
     sessions = set()
     verified_count = 0
-    for inv in invs:
+    last_idx = len(invs) - 1
+    for idx, inv in enumerate(invs):
+        inv_kind = inv.get("kind")
         inv_path = inv.get("path")
         if not isinstance(inv_path, str) or not inv_path:
             return None, "author/fixer invocation path is missing"
         ps_path = os.path.join(inv_path, "profile_state.json")
+        if os.path.islink(ps_path):
+            return None, "profile_state.json must not be a symlink for %s invocation in attempt %d" % (inv_kind, attempt)
         ps = X._load(ps_path)
         if ps is X.BAD or not isinstance(ps, dict):
-            return None, "missing or unreadable profile_state.json for %s invocation in attempt %d" % (inv.get("kind"), attempt)
-        if "plan_id" in ps and ps["plan_id"] != plan_id:
-            return None, "profile_state.json plan_id mismatch in attempt %d" % attempt
-        if "unit_id" in ps and ps["unit_id"] != unit_id:
-            return None, "profile_state.json unit_id mismatch in attempt %d" % attempt
-        if "attempt" in ps and ps["attempt"] != attempt:
-            return None, "profile_state.json attempt mismatch in attempt %d" % attempt
-        if "kind" in ps and ps["kind"] != inv.get("kind"):
-            return None, "profile_state.json kind mismatch in attempt %d" % attempt
+            return None, "missing or unreadable profile_state.json for %s invocation in attempt %d" % (inv_kind, attempt)
+        if "version" in ps and (isinstance(ps["version"], bool) or ps["version"] != 1):
+            return None, "profile_state.json has invalid version for %s invocation in attempt %d" % (inv_kind, attempt)
+        if (ps.get("profile") != ident["profile"]
+                or ps.get("supervisor_commit") != ident["supervisor_commit"]
+                or ps.get("profile_digest") != ident["profile_digest"]
+                or ps.get("plan_id") != plan_id
+                or ps.get("unit_id") != unit_id
+                or isinstance(ps.get("attempt"), bool) or ps.get("attempt") != attempt
+                or ps.get("kind") != inv_kind
+                or ps.get("role") != author_role
+                or ps.get("harness") != author_route.harness):
+            return None, "profile_state.json identity mismatch for %s invocation in attempt %d" % (inv_kind, attempt)
+        req = ps.get("requested")
+        if (not isinstance(req, dict) or req.get("role") != author_role
+                or req.get("harness") != author_route.harness
+                or req.get("model") != author_route.model
+                or req.get("effort") != author_route.effort):
+            return None, "profile_state.json requested route mismatch for %s invocation in attempt %d" % (inv_kind, attempt)
+        ok_flag = ps.get("ok")
+        status = ps.get("status")
+        if not isinstance(ok_flag, bool) or status not in ("succeeded", "failed"):
+            return None, "incomplete %s invocation in attempt %d (ok=%r, status=%r)" % (inv_kind, attempt, ok_flag, status)
+        if (ok_flag and status != "succeeded") or (not ok_flag and status != "failed"):
+            return None, "inconsistent %s invocation terminal state in attempt %d" % (inv_kind, attempt)
+        if not isinstance(ps.get("finished_at"), str) or not ps["finished_at"].strip():
+            return None, "incomplete %s invocation missing finished_at in attempt %d" % (inv_kind, attempt)
+        if not _finite_number(ps.get("elapsed_seconds")):
+            return None, "invalid elapsed_seconds for %s invocation in attempt %d" % (inv_kind, attempt)
         raw_sid = ps.get("session_id")
         raw_cid = ps.get("conversation_id")
-        sid = None
-        cid = None
-        if raw_sid is not None:
-            sid = _sanitize_observed_str(raw_sid)
-            if not sid:
-                return None, "profile_state.json has invalid session_id in attempt %d" % attempt
-        if raw_cid is not None:
-            cid = _sanitize_observed_str(raw_cid)
-            if not cid:
-                return None, "profile_state.json has invalid conversation_id in attempt %d" % attempt
-        if sid and cid and not hmac.compare_digest(sid.encode("utf-8"), cid.encode("utf-8")):
-            return None, "profile_state.json session_id and conversation_id mismatch in attempt %d" % attempt
-        if sid:
-            sessions.add(sid)
-        if cid:
-            sessions.add(cid)
-        ok_flag = ps.get("ok")
-        if ok_flag is False:
-            continue
-        if ok_flag is not None and not isinstance(ok_flag, bool):
-            return None, "profile_state.json has invalid ok field in attempt %d" % attempt
-        if not sid and not cid:
-            return None, "verified %s invocation in attempt %d has no session_id in profile_state.json" % (inv.get("kind"), attempt)
-        verified_count += 1
+        if ok_flag:
+            if (ps.get("outcome") != "success"
+                    or ps.get("category") is not None
+                    or ps.get("error") is not None):
+                return None, "succeeded %s invocation in attempt %d has invalid terminal outcome" % (inv_kind, attempt)
+            ev_cat, ev_msg = _validate_route_evidence(
+                author_role, author_route, req, ps.get("selected"), ps.get("observed"), raw_sid, raw_cid,
+            )
+            if ev_cat is not None:
+                return None, "verified %s invocation in attempt %d failed evidence check (%s): %s" % (inv_kind, attempt, ev_cat, ev_msg)
+            cp_err = _validate_author_checkpoint(
+                ps, ps.get("checkpoint"), inv_path, plan_id, unit_id, attempt, inv_kind,
+                ident, author_role, author_route, True, raw_sid,
+            )
+            if cp_err is not None:
+                return None, cp_err
+            sessions.add(raw_sid)
+            verified_count += 1
+        else:
+            if (not isinstance(ps.get("category"), str) or not ps["category"].strip()
+                    or not isinstance(ps.get("outcome"), str) or not ps["outcome"].strip()):
+                return None, "failed %s invocation in attempt %d has incomplete failure metadata" % (inv_kind, attempt)
+            if (raw_sid is None) != (raw_cid is None):
+                return None, "failed %s invocation in attempt %d has mismatched session_id and conversation_id" % (inv_kind, attempt)
+            sid = None
+            cid = None
+            if raw_sid is not None:
+                sid = _sanitize_observed_str(raw_sid)
+                if not sid:
+                    return None, "failed %s invocation in attempt %d has invalid session_id" % (inv_kind, attempt)
+            if raw_cid is not None:
+                cid = _sanitize_observed_str(raw_cid)
+                if not cid:
+                    return None, "failed %s invocation in attempt %d has invalid conversation_id" % (inv_kind, attempt)
+            if sid and cid and not hmac.compare_digest(sid.encode("utf-8"), cid.encode("utf-8")):
+                return None, "failed %s invocation in attempt %d has mismatched session_id and conversation_id" % (inv_kind, attempt)
+            cp_err = _validate_author_checkpoint(
+                ps, ps.get("checkpoint"), inv_path, plan_id, unit_id, attempt, inv_kind,
+                ident, author_role, author_route, False, sid,
+            )
+            if cp_err is not None:
+                return None, cp_err
+            if sid:
+                sessions.add(sid)
+            if cid:
+                sessions.add(cid)
+            if idx == last_idx:
+                return None, "latest %s invocation in attempt %d failed (%s); unresolved failure" % (
+                    inv_kind, attempt, _sanitize_code(ps.get("category"), "worker_error"),
+                )
     if verified_count == 0 or not sessions:
         return None, "no verified author or fixer session found in profile_state.json for attempt %d" % attempt
     return sessions, None
@@ -252,7 +450,8 @@ def prior_review_sessions(adir, review_mod, exclude_round=None, exclude_seq=None
         for c in calls:
             if not isinstance(c, dict):
                 continue
-            if exclude_round is not None and R == exclude_round and c.get("seq") == exclude_seq:
+            if (exclude_round is not None and exclude_seq is not None
+                    and R == exclude_round and c.get("seq") == exclude_seq):
                 continue
             for key in ("session_id", "conversation_id"):
                 val = _sanitize_observed_str(c.get(key))
@@ -309,19 +508,21 @@ def _parse_review_json(text):
 
 def _check_retry_round_matches(rd, ident, review_role, route, review_mod):
     if (rd.get("profile") != ident["profile"]
+            or rd.get("supervisor_commit") != ident["supervisor_commit"]
+            or rd.get("profile_digest") != ident["profile_digest"]
             or rd.get("review_role") != review_role
             or rd.get("role") != review_role
             or rd.get("harness") != route.harness
             or rd.get("model") != route.model
             or rd.get("effort") != route.effort
-            or rd.get("same_family_fallback")):
+            or rd.get("same_family_fallback") is not False):
         raise review_mod.ReviewError(
             "round r%s does not match the bound profile tuple (%s, %s, %s, %s)"
             % (rd.get("round"), ident["profile"], review_role, route.model, route.effort)
         )
     req = rd.get("requested")
-    if isinstance(req, dict) and (
-            req.get("role") != review_role or req.get("harness") != route.harness
+    if (not isinstance(req, dict)
+            or req.get("role") != review_role or req.get("harness") != route.harness
             or req.get("model") != route.model or req.get("effort") != route.effort):
         raise review_mod.ReviewError("round r%s requested tuple mismatch" % rd.get("round"))
 
@@ -425,6 +626,9 @@ def _profile_call(root, plan_id, unit_id, attempt, adir, rdir, round_num, cand, 
                 raise _CallFailure(ec, ec, "preflight quota or model validation failed (%s)" % ec)
             if not isinstance(allowance, dict) or not allowance:
                 raise _CallFailure("quota_unavailable", "quota_unavailable", "preflight returned no usable quota allowance")
+            sel_cat, sel_msg = _validate_selected(route, call["selected"])
+            if sel_cat is not None:
+                raise _CallFailure(sel_cat, sel_cat, sel_msg)
             route_preflight.verify_neutral_dir(model_cwd, forbidden=forbidden, require_empty=True)
             worker_env = route_preflight.sanitize_provider_env(E.worker_env(), forbidden=forbidden)
             try:
@@ -438,14 +642,18 @@ def _profile_call(root, plan_id, unit_id, attempt, adir, rdir, round_num, cand, 
                 raise _CallFailure("timeout", "timeout", "provider invocation timed out", timed_out=True)
             except Exception as e:
                 raise _CallFailure("transport_error", "transport_error", "provider invocation failed: %s" % _sanitize_msg(str(e)))
+        raw_sid = None
+        raw_cid = None
         if isinstance(res, dict):
-            sid = _sanitize_observed_str(res.get("session_id"))
-            cid = _sanitize_observed_str(res.get("conversation_id"))
+            raw_sid = res.get("session_id")
+            raw_cid = res.get("conversation_id")
+            sid = _sanitize_observed_str(raw_sid)
+            cid = _sanitize_observed_str(raw_cid)
             if sid:
                 call["session_id"] = sid
             if cid:
                 call["conversation_id"] = cid
-            elif sid:
+            elif sid and raw_cid is None:
                 call["conversation_id"] = sid
             if _finite_number(res.get("elapsed_seconds")):
                 call["elapsed_seconds"] = float(res["elapsed_seconds"])
@@ -471,19 +679,18 @@ def _profile_call(root, plan_id, unit_id, attempt, adir, rdir, round_num, cand, 
                 or res.get("used_tools") is not False or res.get("used_subagents") is not False
                 or res.get("used_alternate") is not False):
             raise _CallFailure("policy_violation", "policy_violation", "transport result failed policy checks")
-        obs = call["observed"] or {}
-        for k, val in (
-            ("session_id", call["session_id"]),
-            ("observed_init_model", obs.get("init_model")),
-            ("observed_planner_model", obs.get("planner_model")),
-            ("observed_response_model", obs.get("response_model")),
-            ("observed_display_name", obs.get("display_name")),
-        ):
-            if not isinstance(val, str) or not val.strip():
-                raise _CallFailure("unverified_identity", "unverified_identity", "missing observed transport field: %s" % k)
-        if (call["conversation_id"]
-                and not hmac.compare_digest(call["session_id"].encode("utf-8"), call["conversation_id"].encode("utf-8"))):
-            raise _CallFailure("unverified_identity", "unverified_identity", "session_id and conversation_id mismatch")
+        if not isinstance(raw_sid, str) or not profile_transport.is_canonical_uuid(raw_sid):
+            raise _CallFailure("bad_session", "bad_session", "transport returned invalid session_id")
+        if raw_cid is not None and (
+                not isinstance(raw_cid, str) or not profile_transport.is_canonical_uuid(raw_cid)
+                or not hmac.compare_digest(raw_sid.encode("utf-8"), raw_cid.encode("utf-8"))):
+            raise _CallFailure("bad_session", "bad_session", "transport returned mismatched conversation_id")
+        ev_cat, ev_msg = _validate_route_evidence(
+            review_role, route, call["requested"], call["selected"], call["observed"],
+            call["session_id"], call["conversation_id"],
+        )
+        if ev_cat is not None:
+            raise _CallFailure(ev_cat, ev_cat, ev_msg)
         author_sids, auth_err = verified_author_sessions(root, plan_id, unit_id, attempt)
         if auth_err is not None:
             raise _CallFailure("missing_author_evidence", "missing_author_evidence", auth_err)
@@ -558,7 +765,10 @@ def run_profiled_review(root, plan_id, unit, retry=False, timeout=900.0, max_cha
         route = prof["route"]
         j, n, adir, wt = review_mod._current(root, plan_id, approved_unit)
         cand = j["candidate"]
-        _, auth_err = verified_author_sessions(root, plan_id, approved_unit["id"], n)
+        _, auth_err = verified_author_sessions(
+            root, plan_id, approved_unit["id"], n,
+            ident=ident, author_role=prof["author_role"], author_route=prof["author_route"],
+        )
         if auth_err is not None:
             raise review_mod.ReviewError(auth_err)
         rounds = review_mod._rounds(adir)
@@ -709,11 +919,12 @@ def profiled_review_state(root, plan_id, unit, plan=None, review_mod=None):
         return no("round r%d has no verdict (%s)" % (R, rd.get("state")))
     if rd.get("candidate") not in eq:
         return no("round r%d reviewed %s, not the current candidate" % (R, str(rd.get("candidate"))[:12]))
-    if rd.get("same_family_fallback"):
+    if rd.get("same_family_fallback") is not False:
         return no("round r%d used a disallowed fallback" % R)
-    if rd.get("checkpoint") is not None:
+    if rd.get("checkpoint") is not None or os.path.lexists(os.path.join(rdir, "checkpoint.json")):
         return no("round r%d still has an unresolved failure checkpoint" % R)
     if (rd.get("profile") != ident["profile"]
+            or rd.get("supervisor_commit") != ident["supervisor_commit"]
             or rd.get("profile_digest") != ident["profile_digest"]
             or rd.get("review_role") != review_role
             or rd.get("role") != review_role
@@ -721,55 +932,47 @@ def profiled_review_state(root, plan_id, unit, plan=None, review_mod=None):
             or rd.get("model") != route.model
             or rd.get("effort") != route.effort):
         return no("round r%d does not match the bound profile route (%s, %s, %s)" % (R, review_role, route.harness, route.model))
+    rd_req = rd.get("requested")
+    if (not isinstance(rd_req, dict) or rd_req.get("role") != review_role
+            or rd_req.get("harness") != route.harness or rd_req.get("model") != route.model
+            or rd_req.get("effort") != route.effort):
+        return no("round r%d requested route metadata failed verification" % R)
     calls = rd.get("calls")
     if not isinstance(calls, list) or not calls:
         return no("round r%d has no recorded reviewer calls" % R)
-    ok_calls = [c for c in calls if isinstance(c, dict) and c.get("state") == "ok"]
+    ok_calls = [c for c in calls if isinstance(c, dict) and (c.get("state") == "ok" or c.get("ok") is True)]
     if len(ok_calls) != 1 or calls[-1] is not ok_calls[0]:
         return no("round r%d does not end with a single verified ok reviewer call" % R)
     c_ok = ok_calls[0]
     req = c_ok.get("requested")
     sel = c_ok.get("selected")
     obs = c_ok.get("observed")
-    if (c_ok.get("ok") is not True or c_ok.get("category") is not None
+    c_seq = c_ok.get("seq")
+    if (c_ok.get("state") != "ok" or c_ok.get("ok") is not True
+            or c_ok.get("classification") != "OK" or c_ok.get("category") is not None
             or c_ok.get("outcome") != "success" or c_ok.get("timed_out") is not False
             or c_ok.get("profile") != ident["profile"]
-            or c_ok.get("role") != review_role or c_ok.get("harness") != route.harness
+            or c_ok.get("role") != review_role or c_ok.get("review_role") != review_role
+            or c_ok.get("harness") != route.harness or c_ok.get("family") != route.harness
             or c_ok.get("model") != route.model or c_ok.get("effort") != route.effort
+            or isinstance(c_seq, bool) or not isinstance(c_seq, int) or c_seq < 1
             or not _finite_number(c_ok.get("elapsed_seconds"))):
         return no("round r%d reviewer call metadata failed verification" % R)
-    if (not isinstance(req, dict) or req.get("role") != review_role
-            or req.get("harness") != route.harness or req.get("model") != route.model
-            or req.get("effort") != route.effort):
-        return no("round r%d requested route metadata failed verification" % R)
-    if (not isinstance(sel, dict) or sel.get("harness") != route.harness
-            or sel.get("model") != route.model or sel.get("effort") != route.effort
-            or not _sanitize_observed_str(sel.get("model_label"))
-            or not _sanitize_observed_str(sel.get("executable"))
-            or not _sanitize_observed_str(sel.get("version"))
-            or not _sanitize_observed_str(sel.get("quota_group"))):
-        return no("round r%d selected model or quota metadata failed verification" % R)
-    if (not isinstance(obs, dict)
-            or not _sanitize_observed_str(obs.get("init_model"))
-            or not _sanitize_observed_str(obs.get("planner_model"))
-            or not _sanitize_observed_str(obs.get("response_model"))
-            or not _sanitize_observed_str(obs.get("display_name"))
-            or obs.get("used_tools") is not False
-            or obs.get("used_subagents") is not False
-            or obs.get("used_alternate") is not False):
-        return no("round r%d observed model or policy metadata failed verification" % R)
-    sid = _sanitize_observed_str(c_ok.get("session_id"))
-    if not sid:
-        return no("round r%d reviewer session id is missing" % R)
-    cid = _sanitize_observed_str(c_ok.get("conversation_id"))
-    if cid and not hmac.compare_digest(sid.encode("utf-8"), cid.encode("utf-8")):
-        return no("round r%d reviewer session_id and conversation_id mismatch" % R)
-    author_sids, auth_err = verified_author_sessions(root, plan_id, approved_unit["id"], n)
+    ev_cat, ev_msg = _validate_route_evidence(
+        review_role, route, req, sel, obs, c_ok.get("session_id"), c_ok.get("conversation_id"),
+    )
+    if ev_cat is not None:
+        return no("round r%d reviewer evidence failed verification (%s): %s" % (R, ev_cat, ev_msg))
+    sid = c_ok["session_id"]
+    author_sids, auth_err = verified_author_sessions(
+        root, plan_id, approved_unit["id"], n,
+        ident=ident, author_role=prof["author_role"], author_route=prof["author_route"],
+    )
     if auth_err is not None:
         return no(auth_err)
     if _session_in(sid, author_sids):
         return no("round r%d reviewer session id equals an author or fixer session id" % R)
-    prior_sids = prior_review_sessions(adir, review_mod, exclude_round=R, exclude_seq=c_ok.get("seq"))
+    prior_sids = prior_review_sessions(adir, review_mod, exclude_round=R, exclude_seq=c_seq)
     if _session_in(sid, prior_sids):
         return no("round r%d reviewer session id repeats an earlier review session" % R)
     try:
