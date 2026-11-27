@@ -376,7 +376,11 @@ def _validate_info(info):
 def _validate_prompt(prompt):
     if not isinstance(prompt, str) or not prompt.strip() or "\x00" in prompt:
         return "invalid_arguments"
-    if len(prompt) > _MAX_PROMPT_CHARS:
+    try:
+        encoded = prompt.encode("utf-8")
+    except UnicodeEncodeError:
+        return "invalid_arguments"
+    if len(encoded) > 120000:
         return "invalid_arguments"
     return None
 
