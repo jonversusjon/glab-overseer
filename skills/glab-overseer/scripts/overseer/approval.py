@@ -16,7 +16,7 @@ import hashlib
 import json
 import os
 
-from . import paths, plan as P, store
+from . import paths, plan as P, profile, store
 
 CLOSED_STATES = ("merged", "closed", "abandoned", "split")
 FACETS = ("authorization", "execution", "evidence", "closure", "tracker")
@@ -108,7 +108,8 @@ def approve_plan(root, plan, approver):
               "titles": [drafts[u["id"]]["title"] for u in norm["units"]], "status": "approved"}
 
     if prev and prev.get("digest") == digest and old_plan == norm \
-            and (old_issues or {}).get("drafts") == drafts:
+            and (old_issues or {}).get("drafts") == drafts \
+            and (profile.active_profile() is None or prev.get("boundary") == P.boundary(norm)):
         result["status"] = "unchanged"
         return result
 
@@ -180,19 +181,27 @@ def _archive_stale_units(root, plan_id, norm, prev, old_plan, old_revs):
         os.rename(os.path.join(udir, name), os.path.join(dest, name))
 
 
-def require_approval(root, plan_id):
-    """Return the approval record, or raise when plan or drafts differ from it."""
+def _verify_stored(root, plan_id):
     paths.check_id(plan_id, "plan id")
     plan, issues, approval = _load_stored(root, plan_id)
-    if approval is None or plan is None or issues is None:
+    if not (isinstance(approval, dict) and isinstance(plan, dict) and isinstance(issues, dict)):
         raise ApprovalError("plan %s has no complete approval" % plan_id)
-    errors, _ = P.validate_plan(plan)
+    active = profile.active_profile()
+    errors, _ = P.validate_plan(plan, require_binding=active is not None)
     if errors:
         raise ApprovalError("stored plan %s no longer validates: %s" % (plan_id, errors[0]))
     if P.approval_digest(plan, issues.get("drafts")) != approval.get("digest"):
         raise ApprovalError("stored plan or issue drafts for %s no longer match the approval digest; "
                             "re-run 'plan approve'" % plan_id)
-    _verified_plan(root, plan_id, plan, approval)
+    if active is not None and approval.get("boundary") != P.boundary(plan):
+        raise ApprovalError("stored approval boundary for %s does not match plan routing binding; "
+                            "re-run 'plan approve'" % plan_id)
+    return _verified_plan(root, plan_id, plan, approval), approval
+
+
+def require_approval(root, plan_id):
+    """Return the approval record, or raise when plan or drafts differ from it."""
+    _, approval = _verify_stored(root, plan_id)
     return approval
 
 
@@ -220,12 +229,30 @@ def apply_revision(plan, rev):
         units.append(u)
     out = dict(plan)
     out["units"] = units
+    if isinstance(plan.get("routing_binding"), dict):
+        binding = copy.deepcopy(plan["routing_binding"])
+        bunits = binding.get("units")
+        if isinstance(bunits, dict):
+            bunits.pop(rev["parent"], None)
+            for c in rev["children"]:
+                if isinstance(c, dict) and c.get("kind") == "code":
+                    bunits[c["id"]] = {
+                        "author_role": c.get("author_role"),
+                        "review_role": c.get("review_role"),
+                    }
+        out["routing_binding"] = binding
     return out
 
 
 def _verified_plan(root, plan_id, plan, approval):
     """Apply every revision after recomputing its digest and re-running the split checks."""
-    for rev in load_revisions(root, plan_id):
+    revs = load_revisions(root, plan_id)
+    if not isinstance(revs, list):
+        raise ApprovalError("revisions for plan %s must be a list" % plan_id)
+    req_binding = profile.active_profile() is not None
+    for rev in revs:
+        if not isinstance(rev, dict) or not isinstance(rev.get("children"), list):
+            raise ApprovalError("malformed revision in plan %s" % plan_id)
         if rev.get("revision_digest") != revision_digest(approval["digest"], rev):
             raise ApprovalError("revision %s of plan %s does not match its digest" % (rev.get("seq"), plan_id))
         parent = next((u for u in plan["units"] if u["id"] == rev.get("parent")), None)
@@ -237,7 +264,7 @@ def _verified_plan(root, plan_id, plan, approval):
         except OwnerStop as e:
             raise ApprovalError("revision %s of plan %s fails its split checks: %s" % (rev.get("seq"), plan_id, e))
         plan = apply_revision(plan, rev)
-        errors, _ = P.validate_plan(plan)
+        errors, _ = P.validate_plan(plan, require_binding=req_binding)
         if errors:
             raise ApprovalError("revision %s of plan %s yields an invalid plan: %s"
                                 % (rev.get("seq"), plan_id, errors[0]))
@@ -246,11 +273,8 @@ def _verified_plan(root, plan_id, plan, approval):
 
 def effective_plan(root, plan_id):
     """The approved plan with all recorded splits applied (verified; see `_verified_plan`)."""
-    plan = store.read_json(_p(root, plan_id, "plan.json"))
-    approval = store.read_json(_p(root, plan_id, "approval.json"), None)
-    if approval is None:
-        raise ApprovalError("plan %s has no approval" % plan_id)
-    return _verified_plan(root, plan_id, plan, approval)
+    eff, _ = _verify_stored(root, plan_id)
+    return eff
 
 
 def find_plan_for_unit(root, unit_id):
@@ -265,7 +289,8 @@ def find_plan_for_unit(root, unit_id):
     return found[0]
 
 
-_INHERIT = ("kind", "prompt", "claims", "test_command", "command", "slurm", "needs", "scope")
+_INHERIT = ("kind", "prompt", "claims", "test_command", "command", "slurm", "needs", "scope",
+            "author_role", "review_role")
 
 
 def _build_children(parent, spec):
@@ -283,6 +308,12 @@ def _build_children(parent, spec):
             raise PlanStateError("child unit id %r does not match %s" % (cid, paths.ID_PATTERN))
         if item.get("kind", parent["kind"]) != parent["kind"]:
             raise OwnerStop("child %s changes the unit kind of %s" % (cid, parent["id"]))
+        for rk in ("author_role", "review_role"):
+            if rk in item:
+                if parent["kind"] != "code" or profile.active_profile() is None:
+                    raise OwnerStop("child %s may not set %s" % (cid, rk))
+                if item[rk] != parent.get(rk):
+                    raise OwnerStop("child %s changes %s of %s" % (cid, rk, parent["id"]))
         if not (isinstance(item.get("outputs"), list) and item["outputs"]):
             raise PlanStateError("child %s must declare outputs as a non-empty list" % cid)
         ppred = dict((o["path"], o) for o in parent["outputs"])
@@ -295,7 +326,7 @@ def _build_children(parent, spec):
             outs.append(dict(ppred[p]) if isinstance(o, str) and p in ppred else o)
         raw["outputs"] = outs
         errors = []
-        known = P.UNIT_KEYS[parent["kind"]]  # a split spec's extra keys were always ignored; they stay ignored
+        known = P.allowed_unit_keys(parent["kind"])  # a split spec's extra keys were always ignored; they stay ignored
         P._validate_unit(dict((k, v) for k, v in dict(raw, slurm=None).items() if k in known),
                          "child %s" % cid, [], None, errors)
         if errors:
@@ -312,8 +343,10 @@ def check_split(parent, kids):
     pclaims = parent.get("claims", [])
     covered, claims_covered = set(), set()
     for k in kids:
+        if not isinstance(k, dict) or not isinstance(k.get("id"), str):
+            raise OwnerStop("malformed child in split of %s" % parent["id"])
         kid = k["id"]
-        if k["kind"] != parent["kind"]:
+        if k.get("kind") != parent["kind"]:
             raise OwnerStop("child %s changes the unit kind of %s" % (kid, parent["id"]))
         if k.get("test_command") != parent.get("test_command"):
             raise OwnerStop("child %s changes test_command of %s" % (kid, parent["id"]))
@@ -321,6 +354,10 @@ def check_split(parent, kids):
             raise OwnerStop("child %s changes the slurm block of %s" % (kid, parent["id"]))
         if k.get("command") != parent.get("command"):
             raise OwnerStop("child %s changes command of %s" % (kid, parent["id"]))
+        if k.get("author_role") != parent.get("author_role"):
+            raise OwnerStop("child %s changes author_role of %s" % (kid, parent["id"]))
+        if k.get("review_role") != parent.get("review_role"):
+            raise OwnerStop("child %s changes review_role of %s" % (kid, parent["id"]))
         dropped = sorted(set(parent["needs"]) - set(k["needs"]))
         if dropped:
             raise OwnerStop("child %s drops need(s) %s of %s" % (kid, ", ".join(dropped), parent["id"]))
@@ -397,7 +434,7 @@ def split_unit(root, plan_id, unit_id, spec, reason):
            "reason": reason.strip(), "children": kids,
            "pre_split_closure": pstate["closure"],
            "drafts": dict((k["id"], P.render_draft(plan_id, k)) for k in kids)}
-    errors, _ = P.validate_plan(apply_revision(eff, rev))
+    errors, _ = P.validate_plan(apply_revision(eff, rev), require_binding=profile.active_profile() is not None)
     if errors:
         raise PlanStateError("split produces an invalid plan: " + "; ".join(errors))
 
@@ -415,12 +452,16 @@ def split_unit(root, plan_id, unit_id, spec, reason):
 def describe_plan(root, plan_id):
     paths.check_id(plan_id, "plan id")
     plan, issues, approval = _load_stored(root, plan_id)
-    if plan is None or approval is None:
+    if not (isinstance(plan, dict) and isinstance(approval, dict)):
         raise PlanStateError("plan %s is not approved" % plan_id)
+    strict = (profile.active_profile() is not None
+              or "routing_profile" in plan or "routing_binding" in plan)
     try:
         require_approval(root, plan_id)
         verdict = "valid"
     except ApprovalError as e:
+        if strict:
+            raise
         verdict = "INVALID: %s" % e
     lines = ["plan: %s" % plan_id, "digest: %s" % approval["digest"],
              "approver: %s at %s" % (approval["approver"], approval["approved_at"]),
@@ -428,6 +469,8 @@ def describe_plan(root, plan_id):
     try:
         units = effective_plan(root, plan_id)["units"]
     except ApprovalError:
+        if strict:
+            raise
         units = plan["units"]
     lines.append("units: %d" % len(units))
     for u in units:

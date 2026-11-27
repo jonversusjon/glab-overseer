@@ -11,7 +11,8 @@ import subprocess
 
 ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
 ID_RE = re.compile(ID_PATTERN)
-STATE_DIRNAME = ".overseer"
+DEFAULT_STATE_DIRNAME = ".overseer"
+STATE_DIRNAME = DEFAULT_STATE_DIRNAME
 
 
 class UnsafePath(ValueError):

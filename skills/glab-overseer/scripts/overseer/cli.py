@@ -9,7 +9,7 @@ import argparse
 import json
 import sys
 
-from . import approval, controller, execution, judge, models, paths, plan as P, report, review, slurm, store, survey
+from . import approval, controller, execution, judge, models, paths, plan as P, profile, report, review, slurm, store, survey
 
 from . import github as _github  # noqa: E402
 
@@ -166,6 +166,7 @@ def _stub(name):
 def build_parser():
     ap = argparse.ArgumentParser(prog="overseer.py", description="glab-overseer supervisor")
     ap.add_argument("--root", default=None, help="project root (default: git toplevel, else cwd)")
+    ap.add_argument("--routing-profile", default=None, help="routing profile name (e.g. zf1-annot)")
     sub = ap.add_subparsers(dest="command", metavar="COMMAND", title="commands")
     for name, c in COMMANDS.items():
         sp = sub.add_parser(name, help=c["help"], description=c["help"])
@@ -186,17 +187,21 @@ def main(argv=None):
     if extra:
         ap.error("unrecognized arguments: %s" % " ".join(extra))
     try:
-        return cmd["run"](args)
-    except (store.LockHeld, store.LockAlive, store.UnlockBusy) as e:
+        with profile.use_profile(args.routing_profile):
+            try:
+                return cmd["run"](args)
+            except (store.LockHeld, store.LockAlive, store.UnlockBusy) as e:
+                _err("error: %s" % e)
+            except (approval.ApprovalError, approval.PlanStateError, P.PlanError,
+                    paths.InvalidId, paths.UnsafePath, ValueError, OSError) as e:
+                _err("error: %s" % e)
+            except approval.OwnerStop as e:
+                _err(str(e))
+                try:
+                    store.append_event(paths.find_root(args.root), "OWNER_STOP", command=args.command,
+                                       reason=str(e).split("OWNER_STOP: ", 1)[-1])
+                except OSError:
+                    pass
+    except ValueError as e:
         _err("error: %s" % e)
-    except (approval.ApprovalError, approval.PlanStateError, P.PlanError,
-            paths.InvalidId, paths.UnsafePath, ValueError, OSError) as e:
-        _err("error: %s" % e)
-    except approval.OwnerStop as e:
-        _err(str(e))
-        try:
-            store.append_event(paths.find_root(args.root), "OWNER_STOP", command=args.command,
-                               reason=str(e).split("OWNER_STOP: ", 1)[-1])
-        except OSError:
-            pass
     return 1

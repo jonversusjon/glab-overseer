@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 
+from . import profile
 from .paths import ID_PATTERN, glob_match, has_glob_meta, relpath_problem, valid_id
 
 CAP_MAX = {"workers": 3, "attempts": 2, "review_rounds": 3}
@@ -189,7 +190,14 @@ def _slurm_errors(label, block, errors):
         errors.append("%s: slurm cpus must be a positive integer" % label)
 
 
-def validate_plan(plan):
+def allowed_unit_keys(kind):
+    keys = UNIT_KEYS[kind]
+    if kind == "code" and profile.active_profile() is not None:
+        return keys + ("author_role", "review_role")
+    return keys
+
+
+def validate_plan(plan, require_binding=False):
     """Return (errors, warnings): lists of one-line strings."""
     errors, warnings = [], []
     if not isinstance(plan, dict):
@@ -203,9 +211,25 @@ def validate_plan(plan):
     if not (isinstance(plan.get("target_branch"), str) and plan["target_branch"].strip()):
         errors.append("missing or empty field 'target_branch'")
 
-    extra = sorted(k for k in plan if k not in PLAN_KEYS)
+    active = profile.active_profile()
+    allowed_plan_keys = PLAN_KEYS + (("routing_profile", "routing_binding") if active is not None else ())
+    if active is None:
+        if "routing_profile" in plan:
+            errors.append("plan: routing_profile %r is not allowed without --routing-profile"
+                          % (plan.get("routing_profile"),))
+        if "routing_binding" in plan:
+            errors.append("plan: routing_binding is not allowed without --routing-profile")
+        extra = sorted(k for k in plan if k not in PLAN_KEYS and k not in ("routing_profile", "routing_binding"))
+    else:
+        if plan.get("routing_profile") != active:
+            errors.append("plan: routing_profile %r does not match active profile %r"
+                          % (plan.get("routing_profile"), active))
+        if require_binding and "routing_binding" not in plan:
+            errors.append("plan: missing required 'routing_binding'")
+        extra = sorted(k for k in plan if k not in allowed_plan_keys)
     if extra:
-        errors.append("plan: unknown key(s) %s (allowed: %s)" % (", ".join(repr(k) for k in extra), ", ".join(PLAN_KEYS)))
+        errors.append("plan: unknown key(s) %s (allowed: %s)"
+                      % (", ".join(repr(k) for k in extra), ", ".join(allowed_plan_keys)))
 
     scope = plan.get("scope")
     plan_scope = []
@@ -281,6 +305,9 @@ def validate_plan(plan):
     if cyc:
         errors.append("dependency cycle among units: %s" % ", ".join(cyc))
 
+    if active is not None and "routing_binding" in plan:
+        errors.extend(profile.binding_errors(plan["routing_binding"], units, active))
+
     _overlap_warnings(units, graph, warnings)
     return errors, warnings
 
@@ -337,7 +364,7 @@ def _validate_unit(u, label, plan_scope, plan_slurm, errors, target=None):
     if kind not in KINDS:
         errors.append("%s: kind %r must be 'code', 'job' or 'pr'" % (label, kind))
         return
-    allowed = UNIT_KEYS[kind]
+    allowed = allowed_unit_keys(kind)
     extra = sorted(k for k in u if k not in allowed and k not in reported)
     if extra:
         msg = "%s: unknown key(s) %s for a %s unit (allowed: %s)" % (
@@ -361,6 +388,13 @@ def _validate_unit(u, label, plan_scope, plan_slurm, errors, target=None):
         claims = u.get("claims")
         if _present(claims) and not (isinstance(claims, list) and all(isinstance(c, str) and c.strip() for c in claims)):
             errors.append("%s: claims must be a list of non-empty strings" % label)
+        if profile.active_profile() is not None:
+            if not profile.valid_author_role(u.get("author_role")):
+                errors.append("%s: author_role %r must be one of %s"
+                              % (label, u.get("author_role"), ", ".join(profile.AUTHOR_ROLES)))
+            if not profile.valid_review_role(u.get("review_role")):
+                errors.append("%s: review_role %r must be one of %s"
+                              % (label, u.get("review_role"), ", ".join(profile.REVIEW_ROLES)))
     scope = u.get("scope")
     if scope is not None and _check_globs(label, "scope glob", scope, errors):
         for g in scope:
@@ -452,6 +486,9 @@ def normalize_unit(u, target=None):
         out["prompt"] = u["prompt"]
         out["claims"] = list(u["claims"])
         out["test_command"] = u["test_command"]
+        if profile.active_profile() is not None:
+            out["author_role"] = u["author_role"]
+            out["review_role"] = u["review_role"]
     else:
         out["command"] = u["command"]
     if u.get("scope"):
@@ -463,6 +500,12 @@ def normalize_unit(u, target=None):
 
 def normalize_plan(plan):
     """Canonical semantic form of a valid plan; the digest is computed over this."""
+    active = profile.active_profile()
+    if active is None and ("routing_profile" in plan or "routing_binding" in plan):
+        raise PlanError("profiled plan is not allowed without --routing-profile")
+    if active is not None and plan.get("routing_profile") != active:
+        raise PlanError("plan routing_profile %r does not match active profile %r"
+                        % (plan.get("routing_profile"), active))
     out = {
         "plan_id": plan["plan_id"],
         "repo": plan["repo"],
@@ -474,6 +517,9 @@ def normalize_plan(plan):
     }
     if plan.get("slurm"):
         out["slurm"] = dict(plan["slurm"])
+    if active is not None:
+        out["routing_profile"] = active
+        out["routing_binding"] = profile.build_binding(out["units"], active)
     return out
 
 
@@ -502,10 +548,13 @@ def render_drafts(plan):
 
 
 def boundary(plan):
-    return {
+    out = {
         "repo": plan["repo"], "target_branch": plan["target_branch"],
         "scope": plan["scope"], "caps": plan["caps"], "slurm": plan.get("slurm"),
     }
+    if "routing_binding" in plan:
+        out["routing_binding"] = plan["routing_binding"]
+    return out
 
 
 def canonical_json(obj):
