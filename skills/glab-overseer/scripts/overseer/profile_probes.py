@@ -546,7 +546,9 @@ def run_probe_transport(
     if not isinstance(prior_session_id, str) or not prior_session_id.strip():
         prior_session_id = None
     _invalidate_state(root, active, role_val, "probe_transport")
-    info, allowance, err_cat = _inspect(role_val, base, preflight_timeout)
+    forbidden = (root,) if isinstance(root, str) and root else ()
+    with route_preflight.forbidden_boundaries(*forbidden):
+        info, allowance, err_cat = _inspect(role_val, base, preflight_timeout)
     if err_cat is not None:
         rc, _ = _fail(root, active, role_val, "probe_transport", err_cat)
         return rc
@@ -558,11 +560,11 @@ def run_probe_transport(
     if helper is None or not callable(helper):
         rc, _ = _fail(root, active, role_val, "probe_transport", "transport_helper_unavailable")
         return rc
-    worker_env = E.worker_env(base)
+    worker_env = route_preflight.sanitize_provider_env(E.worker_env(base), forbidden=forbidden)
     expected_verdict, challenge_prompt = _make_transport_challenge()
     err_cat = None
-    with tempfile.TemporaryDirectory(prefix="ovr-probe-") as cwd:
-        try:
+    try:
+        with route_preflight.neutral_scratch_dir(prefix="ovr-probe-", forbidden=forbidden) as cwd:
             res = helper(
                 dict(info),
                 challenge_prompt,
@@ -577,12 +579,12 @@ def run_probe_transport(
                 use_g1_credits=False,
                 allow_alternate=False,
             )
-        except route_preflight.PreflightError as e:
-            err_cat = _normalize_category(getattr(e, "category", None), default="transport_error")
-        except (TimeoutError, subprocess.TimeoutExpired):
-            err_cat = "timeout"
-        except Exception:
-            err_cat = "transport_error"
+    except route_preflight.PreflightError as e:
+        err_cat = _normalize_category(getattr(e, "category", None), default="transport_error")
+    except (TimeoutError, subprocess.TimeoutExpired):
+        err_cat = "timeout"
+    except Exception:
+        err_cat = "transport_error"
     if err_cat is not None:
         rc, _ = _fail(root, active, role_val, "probe_transport", err_cat)
         return rc

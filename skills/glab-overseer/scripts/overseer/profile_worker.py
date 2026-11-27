@@ -1,10 +1,12 @@
 """Profiled zf1-annot author/fixer dispatch, strict text worker, and atomic Git diff application."""
 import hashlib
 import json
+import math
 import os
 import posixpath
 import re
 import stat
+import subprocess
 import sys
 import time
 
@@ -13,11 +15,12 @@ from . import approval, env as E, execution as X, paths, profile, profile_transp
 PROFILE_NAME = "zf1-annot"
 DEFAULT_INVOKE_TIMEOUT = 600
 PREFLIGHT_TIMEOUT = 30
-MAX_PROMPT_BYTES = 120000
+MAX_PROMPT_BYTES = getattr(profile_transport, "MAX_PROMPT_BYTES", 120000)
 _ALLOWED_KINDS = ("author", "fixer")
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
 _INDEX_RE = re.compile(r"^index ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})(?: (100644|100755))?$")
 _CODE_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _RETRYABLE_CATEGORIES = frozenset((
     "quota_exhausted", "rate_limited", "auth_error", "timeout", "watchdog_error",
     "cli_error", "cli_error_unattributed", "transport_error", "network_error",
@@ -44,8 +47,27 @@ class WorkerError(Exception):
 def _sanitize_msg(msg):
     if not isinstance(msg, str):
         msg = str(msg)
+    msg = _ANSI_RE.sub(" ", msg)
     cleaned = " ".join("".join(c if 32 <= ord(c) < 127 else " " for c in msg).split())
     return cleaned[:300]
+
+
+def _sanitize_code(val, default):
+    if isinstance(val, str) and _CODE_RE.match(val):
+        return val
+    return default
+
+
+def _sanitize_observed_str(val):
+    if not isinstance(val, str):
+        return None
+    cleaned = _ANSI_RE.sub(" ", val)
+    cleaned = "".join(c for c in cleaned if ord(c) >= 32 and ord(c) != 127).strip()
+    return cleaned[:300] if cleaned else None
+
+
+def _finite_number(val):
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
 
 
 def _sha256_text(text):
@@ -66,7 +88,7 @@ def _check_prompt_bytes(text):
 
 def _write_text_atomic(path, text):
     tmp = "%s.tmp.%d" % (path, os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
         f.write(text)
         f.flush()
         os.fsync(f.fileno())
@@ -95,6 +117,8 @@ def _approved_code_unit(plan, uid):
 
 def _resolve_profile_route(plan, uid):
     approved_unit = _approved_code_unit(plan, uid)
+    if isinstance(plan, dict) and plan.get("routing_profile") is not None and plan.get("routing_profile") != PROFILE_NAME:
+        raise WorkerError("profile_mismatch", "approved plan routing_profile does not match %s" % PROFILE_NAME)
     try:
         binding = profile.build_binding(plan["units"], name=PROFILE_NAME)
     except ValueError as e:
@@ -422,10 +446,13 @@ def _parse_strict_diff(lines, scope):
         specs.append({"path": path, "is_new": is_new, "add_bytes": add_bytes, "del_bytes": del_bytes})
     if not specs:
         raise WorkerError("malformed_patch", "no file diffs found")
-    ordered = sorted(s["path"] for s in specs)
-    for a, b in zip(ordered, ordered[1:]):
-        if b.startswith(a + "/"):
-            raise WorkerError("unsafe_path", "conflicting file and directory paths: %s" % a)
+    target_set = {s["path"] for s in specs}
+    for s in specs:
+        segs = s["path"].split("/")
+        for k in range(1, len(segs)):
+            pref = "/".join(segs[:k])
+            if pref in target_set:
+                raise WorkerError("unsafe_path", "conflicting file and directory paths: %s" % pref)
     return specs, "\n".join(lines) + "\n"
 
 
@@ -499,9 +526,14 @@ def _apply_validated_diff(wt, text, unit):
 
 
 def _preflight_error_info(exc):
+    msg = _sanitize_msg(str(exc))
+    cat = getattr(exc, "category", None)
+    if isinstance(cat, str) and _CODE_RE.match(cat):
+        head, sep, tail = msg.partition(":")
+        detail = tail.strip() if sep and head.strip() == cat and tail.strip() else msg
+        return cat, detail
     if len(exc.args) >= 2 and isinstance(exc.args[0], str) and _CODE_RE.match(exc.args[0]):
         return exc.args[0], _sanitize_msg(str(exc.args[1]))
-    msg = _sanitize_msg(str(exc))
     head, sep, tail = msg.partition(":")
     if sep and _CODE_RE.match(head.strip()):
         return head.strip(), tail.strip() or msg
@@ -554,214 +586,310 @@ def _empty_state(started_at):
 
 
 def main(argv):
+    def fail_closed(category, message, rc=2):
+        cat = _sanitize_code(category, "worker_error")
+        msg = _sanitize_msg(message or cat)
+        try:
+            sys.stderr.write("profile_worker: %s: %s\n" % (cat, msg))
+            sys.stderr.flush()
+        except OSError:
+            pass
+        return rc
+
     if len(argv) != 2 or argv[0] != "--request" or not os.path.isabs(argv[1]):
-        sys.stderr.write("profile_worker: invalid_arguments: expected --request <abs_path>\n")
-        return 2
+        return fail_closed("invalid_arguments", "expected --request <abs_path>", rc=2)
+    if os.path.islink(argv[1]):
+        return fail_closed("invalid_request", "request path must not be a symlink", rc=2)
     req_path = os.path.realpath(argv[1])
     if not os.path.isfile(req_path) or os.path.basename(req_path) != "worker_request.json":
-        sys.stderr.write("profile_worker: invalid_request: request file missing or invalid\n")
-        return 2
+        return fail_closed("invalid_request", "request file missing or invalid", rc=2)
     inv_dir = os.path.dirname(req_path)
     t0 = time.monotonic()
     state = _empty_state(store.utc_now())
 
-    def finalize(ok, category, outcome, message, files_applied=None):
-        finished = store.utc_now()
-        if not state["elapsed_seconds"]:
-            state["elapsed_seconds"] = round(time.monotonic() - t0, 3)
-        state["ok"] = bool(ok)
-        state["status"] = "succeeded" if ok else "failed"
-        state["category"] = None if ok else category
-        state["outcome"] = "success" if ok else (outcome or category)
-        state["error"] = None if ok else _sanitize_msg(message or category)
-        state["files_applied"] = list(files_applied or [])
-        state["finished_at"] = finished
-        chk = {
-            "version": 1, "profile": PROFILE_NAME,
-            "plan_id": state["plan_id"], "unit_id": state["unit_id"],
-            "attempt": state["attempt"], "kind": state["kind"],
-            "role": state["requested"]["role"], "harness": state["requested"]["harness"],
-            "model": state["requested"]["model"], "effort": state["requested"]["effort"],
-            "same_route_only": True, "fallback_allowed": False,
-            "state": "completed" if ok else "failed",
-            "retry_same_route": (not ok) and (state["category"] in _RETRYABLE_CATEGORIES),
-            "category": state["category"], "outcome": state["outcome"], "reason": state["error"],
-            "session_id": state["session_id"], "elapsed_seconds": state["elapsed_seconds"],
-            "time": finished,
-        }
-        state["checkpoint"] = chk
-        store.write_json_atomic(os.path.join(inv_dir, "checkpoint.json"), chk)
-        store.write_json_atomic(os.path.join(inv_dir, "profile_state.json"), state)
-        term = {
-            "type": "result", "subtype": "success" if ok else "error", "is_error": not ok,
-            "profile": PROFILE_NAME, "role": state["role"], "harness": state["harness"],
-            "requested_model": state["requested"]["model"], "requested_effort": state["requested"]["effort"],
-            "selected_model": state["selected"]["model"], "selected_effort": state["selected"]["effort"],
-            "model": state["observed"]["response_model"] or state["selected"]["model"] or state["requested"]["model"],
-            "effort": state["selected"]["effort"] or state["requested"]["effort"],
-            "observed_init_model": state["observed"]["init_model"],
-            "observed_planner_model": state["observed"]["planner_model"],
-            "observed_response_model": state["observed"]["response_model"],
-            "observed_display_name": state["observed"]["display_name"],
-            "session_id": state["session_id"], "conversation_id": state["session_id"],
-            "elapsed_seconds": state["elapsed_seconds"], "category": state["category"],
-            "outcome": state["outcome"], "files_applied": state["files_applied"],
-            "checkpoint": chk,
-        }
-        sys.stdout.write(json.dumps(term, sort_keys=True) + "\n")
-        sys.stdout.flush()
-        if not ok:
-            sys.stderr.write("profile_worker: %s: %s\n" % (state["category"], state["error"]))
-            sys.stderr.flush()
-        return 0 if ok else 1
-
     try:
-        try:
-            req = store.read_json(req_path, None)
-        except ValueError:
-            raise WorkerError("invalid_request", "malformed worker_request.json")
-        if not isinstance(req, dict) or req.get("version") != 1:
-            raise WorkerError("invalid_request", "unsupported worker_request.json version")
-        str_keys = ("root", "plan_id", "unit_id", "kind", "profile", "supervisor_commit",
-                    "profile_digest", "role", "harness", "model", "effort", "branch",
-                    "base", "worktree", "inv_dir", "task_file", "task_sha256")
-        for k in str_keys:
-            if not isinstance(req.get(k), str) or not req[k]:
-                raise WorkerError("invalid_request", "missing or invalid request field: %s" % k)
-        attempt = req.get("attempt")
-        if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
-            raise WorkerError("invalid_request", "invalid attempt number")
-        if req["kind"] not in _ALLOWED_KINDS:
-            raise WorkerError("invalid_kind", "disallowed worker kind: %s" % _sanitize_msg(req["kind"]))
-        if req["profile"] != PROFILE_NAME:
-            raise WorkerError("profile_mismatch", "unexpected profile in request")
-        state.update({
-            "plan_id": req["plan_id"], "unit_id": req["unit_id"], "attempt": attempt, "kind": req["kind"],
-            "role": req["role"], "harness": req["harness"],
-            "supervisor_commit": req["supervisor_commit"], "profile_digest": req["profile_digest"],
-            "requested": {"role": req["role"], "harness": req["harness"],
-                          "model": req["model"], "effort": req["effort"]},
-        })
-        store.write_json_atomic(os.path.join(inv_dir, "profile_state.json"), state)
+        req = store.read_json(req_path, None)
+    except (ValueError, OSError):
+        return fail_closed("invalid_request", "malformed worker_request.json", rc=2)
+    if not isinstance(req, dict) or req.get("version") != 1:
+        return fail_closed("invalid_request", "unsupported worker_request.json version", rc=2)
+    str_keys = ("root", "plan_id", "unit_id", "kind", "profile", "supervisor_commit",
+                "profile_digest", "role", "harness", "model", "effort", "branch",
+                "base", "worktree", "inv_dir", "task_file", "task_sha256")
+    for k in str_keys:
+        if not isinstance(req.get(k), str) or not req[k]:
+            return fail_closed("invalid_request", "missing or invalid request field: %s" % k, rc=2)
+    attempt = req.get("attempt")
+    if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
+        return fail_closed("invalid_request", "invalid attempt number", rc=2)
+    if req["kind"] not in _ALLOWED_KINDS:
+        return fail_closed("invalid_kind", "disallowed worker kind: %s" % _sanitize_msg(req["kind"]), rc=2)
+    if req["profile"] != PROFILE_NAME:
+        return fail_closed("profile_mismatch", "unexpected profile in request", rc=2)
+    active_before = profile.active_profile()
+    if active_before is not None and active_before != PROFILE_NAME:
+        return fail_closed("profile_mismatch", "ambient profile conflicts with %s" % PROFILE_NAME, rc=2)
+
+    with profile.use_profile(PROFILE_NAME):
+        if profile.active_profile() != PROFILE_NAME:
+            return fail_closed("profile_mismatch", "failed to activate profile %s" % PROFILE_NAME, rc=2)
         if not os.path.isabs(req["inv_dir"]) or os.path.realpath(req["inv_dir"]) != inv_dir:
-            raise WorkerError("containment_error", "request inv_dir does not match actual invocation directory")
+            return fail_closed("containment_error", "request inv_dir does not match actual invocation directory", rc=2)
         if not os.path.isabs(req["root"]) or not os.path.isdir(req["root"]):
-            raise WorkerError("invalid_request", "invalid repository root")
+            return fail_closed("invalid_request", "invalid repository root", rc=2)
         real_root = os.path.realpath(req["root"])
-        adir = paths.attempt_dir(real_root, req["plan_id"], req["unit_id"], attempt)
+        try:
+            adir = paths.attempt_dir(real_root, req["plan_id"], req["unit_id"], attempt)
+        except (paths.InvalidId, ValueError) as e:
+            return fail_closed("invalid_request", str(e), rc=2)
         if (os.path.dirname(inv_dir) != os.path.realpath(os.path.join(adir, "inv"))
                 or not os.path.basename(inv_dir).endswith("-" + req["kind"])):
-            raise WorkerError("containment_error", "invocation directory outside attempt inv root")
-        if (not os.path.isabs(req["task_file"]) or os.path.islink(req["task_file"])
-                or not os.path.isfile(req["task_file"])
-                or os.path.dirname(os.path.realpath(req["task_file"])) != inv_dir):
-            raise WorkerError("containment_error", "task_file must be a regular file inside inv_dir")
+            return fail_closed("containment_error", "invocation directory outside attempt inv root", rc=2)
         intent_path = os.path.join(inv_dir, "intent.json")
+        if os.path.islink(intent_path) or not os.path.isfile(intent_path):
+            return fail_closed("intent_mismatch", "missing or invalid intent.json", rc=2)
+
+        def _build_checkpoint(ok_flag, cat_val, out_val, err_val, finished):
+            return {
+                "version": 1, "profile": PROFILE_NAME,
+                "plan_id": state["plan_id"], "unit_id": state["unit_id"],
+                "attempt": state["attempt"], "kind": state["kind"],
+                "role": state["requested"]["role"], "harness": state["requested"]["harness"],
+                "model": state["requested"]["model"], "effort": state["requested"]["effort"],
+                "same_route_only": True, "fallback_allowed": False,
+                "state": "completed" if ok_flag else "failed",
+                "retry_same_route": (not ok_flag) and (cat_val in _RETRYABLE_CATEGORIES),
+                "category": cat_val, "outcome": out_val, "reason": err_val,
+                "session_id": state["session_id"], "elapsed_seconds": state["elapsed_seconds"],
+                "time": finished,
+            }
+
+        def finalize(ok, category, outcome, message, files_applied=None):
+            finished = store.utc_now()
+            if not state["elapsed_seconds"]:
+                state["elapsed_seconds"] = round(time.monotonic() - t0, 3)
+            ok = bool(ok)
+            cat_val = None if ok else _sanitize_code(category, "worker_error")
+            out_val = "success" if ok else _sanitize_code(outcome, cat_val)
+            err_val = None if ok else _sanitize_msg(message or cat_val)
+            applied_list = list(files_applied or [])
+
+            def _apply_state(ok_flag, c_val, o_val, e_val):
+                state["ok"] = ok_flag
+                state["status"] = "succeeded" if ok_flag else "failed"
+                state["category"] = c_val
+                state["outcome"] = o_val
+                state["error"] = e_val
+                state["files_applied"] = applied_list
+                state["finished_at"] = finished
+                chk = _build_checkpoint(ok_flag, c_val, o_val, e_val, finished)
+                state["checkpoint"] = chk
+                return chk
+
+            chk = _apply_state(ok, cat_val, out_val, err_val)
+            try:
+                store.write_json_atomic(os.path.join(inv_dir, "profile_state.json"), state)
+                store.write_json_atomic(os.path.join(inv_dir, "checkpoint.json"), chk)
+            except Exception as persist_err:
+                persist_msg = _sanitize_msg(str(persist_err)) or type(persist_err).__name__
+                if ok:
+                    ok = False
+                    cat_val = "evidence_error"
+                    out_val = "uncertain" if applied_list else "evidence_error"
+                    err_val = _sanitize_msg(
+                        "evidence persistence failed after atomic patch; worktree state uncertain: %s" % persist_msg
+                        if applied_list else
+                        "evidence persistence failed: %s" % persist_msg
+                    )
+                    chk = _apply_state(False, cat_val, out_val, err_val)
+                    for fname, payload in (("profile_state.json", state), ("checkpoint.json", chk)):
+                        try:
+                            store.write_json_atomic(os.path.join(inv_dir, fname), payload)
+                        except Exception:
+                            pass
+                else:
+                    err_val = _sanitize_msg("%s (evidence persistence failed: %s)" % (err_val or cat_val, persist_msg))
+                    chk = _apply_state(False, cat_val, out_val, err_val)
+
+            term = {
+                "type": "result", "subtype": "success" if ok else "error", "is_error": not ok,
+                "profile": PROFILE_NAME, "role": state["role"], "harness": state["harness"],
+                "requested_model": state["requested"]["model"], "requested_effort": state["requested"]["effort"],
+                "selected_model": state["selected"]["model"], "selected_effort": state["selected"]["effort"],
+                "model": state["observed"]["response_model"] or state["selected"]["model"] or state["requested"]["model"],
+                "effort": state["selected"]["effort"] or state["requested"]["effort"],
+                "observed_init_model": state["observed"]["init_model"],
+                "observed_planner_model": state["observed"]["planner_model"],
+                "observed_response_model": state["observed"]["response_model"],
+                "observed_display_name": state["observed"]["display_name"],
+                "session_id": state["session_id"], "conversation_id": state["session_id"],
+                "elapsed_seconds": state["elapsed_seconds"], "category": state["category"],
+                "outcome": state["outcome"], "files_applied": state["files_applied"],
+                "checkpoint": chk,
+            }
+            try:
+                sys.stdout.write(json.dumps(term, sort_keys=True) + "\n")
+                sys.stdout.flush()
+            except OSError:
+                ok = False
+            if not ok:
+                try:
+                    sys.stderr.write("profile_worker: %s: %s\n" % (state["category"] or "worker_error", state["error"] or "error"))
+                    sys.stderr.flush()
+                except OSError:
+                    pass
+            return 0 if ok else 1
+
         try:
-            intent = store.read_json(intent_path, None)
-        except ValueError:
-            intent = None
-        if not isinstance(intent, dict):
-            raise WorkerError("intent_mismatch", "missing or malformed intent.json")
-        real_wt = os.path.realpath(req["worktree"])
-        for k in ("plan_id", "unit_id", "attempt", "kind", "profile", "supervisor_commit",
-                  "profile_digest", "role", "harness", "model", "effort", "task_sha256"):
-            if intent.get(k) != req[k]:
-                raise WorkerError("intent_mismatch", "intent mismatch on field: %s" % k)
-        if not isinstance(intent.get("cwd"), str) or os.path.realpath(intent["cwd"]) != real_wt:
-            raise WorkerError("intent_mismatch", "intent cwd does not match worktree")
-        active = profile.active_profile()
-        if active not in (None, PROFILE_NAME):
-            raise WorkerError("profile_mismatch", "ambient profile conflicts with %s" % PROFILE_NAME)
-        try:
-            approval.require_approval(real_root, req["plan_id"])
-            plan = approval.effective_plan(real_root, req["plan_id"])
-        except Exception as e:
-            raise WorkerError("approval_error", _sanitize_msg(str(e)))
-        approved_unit, binding, auth_role, route = _resolve_profile_route(plan, req["unit_id"])
-        if (binding["supervisor_commit"] != req["supervisor_commit"]
-                or binding["profile_digest"] != req["profile_digest"]
-                or auth_role != req["role"] or route.harness != req["harness"]
-                or route.model != req["model"] or route.effort != req["effort"]):
-            raise WorkerError("binding_mismatch", "approved profile binding or route mismatch")
-        st = approval.load_unit_state(real_root, req["plan_id"], req["unit_id"])
-        if st["closure"].get("state") in approval.CLOSED_STATES or st["counters"]["attempts"] != attempt:
-            raise WorkerError("state_mismatch", "unit is closed or attempt counter mismatch")
-        ws = W.load_workspace(adir)
-        expected_branch = "overseer/%s/%s/a%d" % (req["plan_id"], req["unit_id"], attempt)
-        if (os.path.realpath(ws["worktree"]) != real_wt or os.path.realpath(os.getcwd()) != real_wt
-                or ws["branch"] != req["branch"] or ws["branch"] != expected_branch
-                or ws["base"] != req["base"]):
-            raise WorkerError("worktree_error", "workspace metadata does not match pinned worktree")
-        _verify_worktree_state(real_wt, ws)
-        with open(req["task_file"], "r", encoding="utf-8") as f:
-            prompt_text = f.read()
-        if _sha256_text(prompt_text) != req["task_sha256"]:
-            raise WorkerError("task_mismatch", "task file digest mismatch")
-        if req["kind"] == "author" and prompt_text != build_author_task(approved_unit):
-            raise WorkerError("task_mismatch", "author task does not match approved unit")
-        _check_prompt_bytes(prompt_text)
-        try:
-            info = route_preflight.inspect_agy(auth_role, base=None, timeout=PREFLIGHT_TIMEOUT)
+            state.update({
+                "plan_id": req["plan_id"], "unit_id": req["unit_id"], "attempt": attempt, "kind": req["kind"],
+                "role": req["role"], "harness": req["harness"],
+                "supervisor_commit": req["supervisor_commit"], "profile_digest": req["profile_digest"],
+                "requested": {"role": req["role"], "harness": req["harness"],
+                              "model": req["model"], "effort": req["effort"]},
+            })
+            store.write_json_atomic(os.path.join(inv_dir, "profile_state.json"), state)
+            if (not os.path.isabs(req["task_file"]) or os.path.islink(req["task_file"])
+                    or not os.path.isfile(req["task_file"])
+                    or os.path.dirname(os.path.realpath(req["task_file"])) != inv_dir):
+                raise WorkerError("containment_error", "task_file must be a regular file inside inv_dir")
+            try:
+                intent = store.read_json(intent_path, None)
+            except ValueError:
+                intent = None
+            if not isinstance(intent, dict):
+                raise WorkerError("intent_mismatch", "missing or malformed intent.json")
+            real_wt = os.path.realpath(req["worktree"])
+            for k in ("plan_id", "unit_id", "attempt", "kind", "profile", "supervisor_commit",
+                      "profile_digest", "role", "harness", "model", "effort", "task_sha256"):
+                if intent.get(k) != req[k]:
+                    raise WorkerError("intent_mismatch", "intent mismatch on field: %s" % k)
+            if not isinstance(intent.get("cwd"), str) or os.path.realpath(intent["cwd"]) != real_wt:
+                raise WorkerError("intent_mismatch", "intent cwd does not match worktree")
+            try:
+                ap = approval.require_approval(real_root, req["plan_id"])
+                plan = approval.effective_plan(real_root, req["plan_id"])
+            except Exception as e:
+                raise WorkerError("approval_error", _sanitize_msg(str(e)))
+            approved_unit, binding, auth_role, route = _resolve_profile_route(plan, req["unit_id"])
+            if isinstance(ap, dict):
+                ap_profile = ap.get("profile") or ap.get("routing_profile")
+                if ap_profile is not None and ap_profile != PROFILE_NAME:
+                    raise WorkerError("profile_mismatch", "saved approval profile mismatch")
+                ap_binding = ap.get("profile_binding")
+                if isinstance(ap_binding, dict):
+                    if (ap_binding.get("profile") != PROFILE_NAME
+                            or ap_binding.get("supervisor_commit") != binding["supervisor_commit"]
+                            or ap_binding.get("profile_digest") != binding["profile_digest"]):
+                        raise WorkerError("binding_mismatch", "saved approval binding mismatch")
+            if (binding["supervisor_commit"] != req["supervisor_commit"]
+                    or binding["profile_digest"] != req["profile_digest"]
+                    or auth_role != req["role"] or route.harness != req["harness"]
+                    or route.model != req["model"] or route.effort != req["effort"]):
+                raise WorkerError("binding_mismatch", "approved profile binding or route mismatch")
+            st = approval.load_unit_state(real_root, req["plan_id"], req["unit_id"])
+            if st["closure"].get("state") in approval.CLOSED_STATES or st["counters"]["attempts"] != attempt:
+                raise WorkerError("state_mismatch", "unit is closed or attempt counter mismatch")
+            ws = W.load_workspace(adir)
+            expected_branch = "overseer/%s/%s/a%d" % (req["plan_id"], req["unit_id"], attempt)
+            if (os.path.realpath(ws["worktree"]) != real_wt or os.path.realpath(os.getcwd()) != real_wt
+                    or ws["branch"] != req["branch"] or ws["branch"] != expected_branch
+                    or ws["base"] != req["base"]):
+                raise WorkerError("worktree_error", "workspace metadata does not match pinned worktree")
+            _verify_worktree_state(real_wt, ws)
+            with open(req["task_file"], "r", encoding="utf-8", newline="") as f:
+                prompt_text = f.read()
+            if _sha256_text(prompt_text) != req["task_sha256"]:
+                raise WorkerError("task_mismatch", "task file digest mismatch")
+            if req["kind"] == "author" and prompt_text != build_author_task(approved_unit):
+                raise WorkerError("task_mismatch", "author task does not match approved unit")
+            _check_prompt_bytes(prompt_text)
+            forbidden = (real_root, real_wt)
+            with route_preflight.neutral_scratch_dir(prefix="zf1-agy-", forbidden=forbidden) as scratch_parent:
+                preflight_cwd = route_preflight.make_neutral_child(scratch_parent, "preflight", forbidden=forbidden)
+                model_cwd = route_preflight.make_neutral_child(scratch_parent, "model", forbidden=forbidden)
+                try:
+                    info = route_preflight.inspect_agy(
+                        auth_role, base=None, timeout=PREFLIGHT_TIMEOUT,
+                        cwd=preflight_cwd, forbidden=forbidden,
+                    )
+                except route_preflight.PreflightError as e:
+                    cat, msg = _preflight_error_info(e)
+                    raise WorkerError(cat, msg)
+                if (not isinstance(info, dict) or info.get("role") != auth_role or info.get("harness") != route.harness
+                        or info.get("model") != route.model or info.get("effort") != route.effort):
+                    raise WorkerError("model_mismatch", "preflight route mismatch")
+                state["selected"] = {
+                    "harness": info.get("harness"), "model": info.get("model"),
+                    "model_label": info.get("model_label"), "effort": info.get("effort"),
+                    "executable": info.get("executable"), "version": info.get("version"),
+                    "quota_group": info.get("selected_quota_group"),
+                }
+                route_preflight.verify_neutral_dir(model_cwd, forbidden=forbidden, require_empty=True)
+                worker_env = route_preflight.sanitize_provider_env(E.worker_env(), forbidden=forbidden)
+                try:
+                    res = profile_transport.invoke_text(
+                        info, prompt_text, cwd=model_cwd, env=worker_env, timeout=_unit_timeout(approved_unit)
+                    )
+                except route_preflight.PreflightError as e:
+                    cat, msg = _preflight_error_info(e)
+                    raise WorkerError(cat, msg)
+                except (TimeoutError, subprocess.TimeoutExpired):
+                    raise WorkerError("timeout", "provider invocation timed out")
+                except Exception as e:
+                    raise WorkerError("transport_error", "provider invocation failed: %s" % _sanitize_msg(str(e)))
+            if isinstance(res, dict):
+                sid = _sanitize_observed_str(res.get("session_id"))
+                if sid:
+                    state["session_id"] = sid
+                    state["conversation_id"] = sid
+                if _finite_number(res.get("elapsed_seconds")):
+                    state["elapsed_seconds"] = res["elapsed_seconds"]
+                if _finite_number(res.get("effective_timeout_seconds")):
+                    state["effective_timeout_seconds"] = res["effective_timeout_seconds"]
+                elif _finite_number(res.get("effective_timeout")):
+                    state["effective_timeout_seconds"] = res["effective_timeout"]
+                state["observed"] = {
+                    "init_model": _sanitize_observed_str(res.get("observed_init_model")),
+                    "planner_model": _sanitize_observed_str(res.get("observed_planner_model")),
+                    "response_model": _sanitize_observed_str(res.get("observed_response_model")),
+                    "display_name": _sanitize_observed_str(res.get("observed_display_name")),
+                    "agent": _sanitize_observed_str(res.get("agent")),
+                    "permission_mode": _sanitize_observed_str(res.get("permission_mode")),
+                    "num_turns": res.get("num_turns") if isinstance(res.get("num_turns"), int) and not isinstance(res.get("num_turns"), bool) else None,
+                    "tool_steps": res.get("tool_steps") if isinstance(res.get("tool_steps"), int) and not isinstance(res.get("tool_steps"), bool) else None,
+                    "used_tools": res.get("used_tools") if isinstance(res.get("used_tools"), bool) else None,
+                    "used_subagents": res.get("used_subagents") if isinstance(res.get("used_subagents"), bool) else None,
+                    "used_alternate": res.get("used_alternate") if isinstance(res.get("used_alternate"), bool) else None,
+                }
+            if not isinstance(res, dict) or res.get("ok") is not True:
+                cat = _sanitize_code(res.get("category") if isinstance(res, dict) else None, "transport_error")
+                out = _sanitize_code(res.get("outcome") if isinstance(res, dict) else None, cat)
+                reason = res.get("finished_reason") if isinstance(res, dict) and isinstance(res.get("finished_reason"), str) else out
+                raise WorkerError(cat, "transport failed (%s): %s" % (out, _sanitize_msg(reason)), outcome=out)
+            if (res.get("outcome") != "success" or res.get("timed_out") is not False
+                    or res.get("role") != auth_role or res.get("harness") != route.harness
+                    or res.get("model") != route.model or res.get("effort") != route.effort
+                    or res.get("used_tools") is not False or res.get("used_subagents") is not False
+                    or res.get("used_alternate") is not False):
+                raise WorkerError("policy_violation", "transport result failed identity or policy checks")
+            for k, val in (
+                ("session_id", state["session_id"]),
+                ("observed_init_model", state["observed"]["init_model"]),
+                ("observed_planner_model", state["observed"]["planner_model"]),
+                ("observed_response_model", state["observed"]["response_model"]),
+                ("observed_display_name", state["observed"]["display_name"]),
+            ):
+                if not isinstance(val, str) or not val.strip():
+                    raise WorkerError("unverified_identity", "missing observed transport field: %s" % k)
+            if not isinstance(res.get("text"), str) or not res["text"].strip():
+                raise WorkerError("empty_response", "empty model response text")
+            applied = _apply_validated_diff(real_wt, res["text"], approved_unit)
+            return finalize(True, None, "success", None, files_applied=applied)
+        except WorkerError as e:
+            return finalize(False, e.category, e.outcome, e.message)
         except route_preflight.PreflightError as e:
             cat, msg = _preflight_error_info(e)
-            raise WorkerError(cat, msg)
-        if (not isinstance(info, dict) or info.get("role") != auth_role or info.get("harness") != route.harness
-                or info.get("model") != route.model or info.get("effort") != route.effort):
-            raise WorkerError("model_mismatch", "preflight route mismatch")
-        state["selected"] = {
-            "harness": info.get("harness"), "model": info.get("model"),
-            "model_label": info.get("model_label"), "effort": info.get("effort"),
-            "executable": info.get("executable"), "version": info.get("version"),
-            "quota_group": info.get("selected_quota_group"),
-        }
-        model_cwd = os.path.join(inv_dir, "model_cwd")
-        if os.path.lexists(model_cwd):
-            raise WorkerError("containment_error", "isolated model_cwd already exists")
-        os.mkdir(model_cwd, 0o700)
-        res = profile_transport.invoke_text(
-            info, prompt_text, cwd=model_cwd, env=E.worker_env(), timeout=_unit_timeout(approved_unit)
-        )
-        if isinstance(res, dict):
-            if isinstance(res.get("session_id"), str) and res["session_id"]:
-                state["session_id"] = res["session_id"]
-                state["conversation_id"] = res["session_id"]
-            if isinstance(res.get("elapsed_seconds"), (int, float)):
-                state["elapsed_seconds"] = res["elapsed_seconds"]
-            if isinstance(res.get("effective_timeout_seconds"), (int, float)):
-                state["effective_timeout_seconds"] = res["effective_timeout_seconds"]
-            elif isinstance(res.get("effective_timeout"), (int, float)):
-                state["effective_timeout_seconds"] = res["effective_timeout"]
-            state["observed"] = {
-                "init_model": res.get("observed_init_model"),
-                "planner_model": res.get("observed_planner_model"),
-                "response_model": res.get("observed_response_model"),
-                "display_name": res.get("observed_display_name"),
-                "agent": res.get("agent"), "permission_mode": res.get("permission_mode"),
-                "num_turns": res.get("num_turns"), "tool_steps": res.get("tool_steps"),
-                "used_tools": res.get("used_tools"), "used_subagents": res.get("used_subagents"),
-                "used_alternate": res.get("used_alternate"),
-            }
-        if not isinstance(res, dict) or res.get("ok") is not True:
-            cat = res.get("category") if isinstance(res, dict) and isinstance(res.get("category"), str) and res["category"] else "transport_error"
-            out = res.get("outcome") if isinstance(res, dict) and isinstance(res.get("outcome"), str) and res["outcome"] else cat
-            reason = res.get("finished_reason") if isinstance(res, dict) and isinstance(res.get("finished_reason"), str) else out
-            raise WorkerError(cat, "transport failed (%s): %s" % (out, _sanitize_msg(reason)), outcome=out)
-        if (res.get("outcome") != "success" or res.get("timed_out") is not False
-                or res.get("role") != auth_role or res.get("harness") != route.harness
-                or res.get("model") != route.model or res.get("effort") != route.effort
-                or res.get("used_tools") is not False or res.get("used_subagents") is not False
-                or res.get("used_alternate") is not False):
-            raise WorkerError("policy_violation", "transport result failed identity or policy checks")
-        for k in ("session_id", "observed_init_model", "observed_planner_model",
-                  "observed_response_model", "observed_display_name"):
-            if not isinstance(res.get(k), str) or not res[k].strip():
-                raise WorkerError("unverified_identity", "missing observed transport field: %s" % k)
-        if not isinstance(res.get("text"), str) or not res["text"].strip():
-            raise WorkerError("empty_response", "empty model response text")
-        applied = _apply_validated_diff(real_wt, res["text"], approved_unit)
-        return finalize(True, None, "success", None, files_applied=applied)
-    except WorkerError as e:
-        return finalize(False, e.category, e.outcome, e.message)
-    except Exception as e:
-        return finalize(False, "worker_error", "worker_error", _sanitize_msg(str(e)))
+            return finalize(False, cat, cat, msg)
+        except Exception as e:
+            return finalize(False, "worker_error", "worker_error", _sanitize_msg(str(e)))
