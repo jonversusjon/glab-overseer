@@ -31,14 +31,36 @@ def _is_within(path, boundary):
         return False
 
 
+def _fake_model_label(route):
+    tag = profile_transport._APPROVED_EFFORT_DISPLAY[route.effort]
+    if route.model.startswith("gemini-"):
+        base = "Gemini Test Model"
+    elif route.model.startswith("claude-"):
+        base = "Claude Test Model"
+    else:
+        base = "Test Model"
+    return base, f"{base} {tag}"
+
+
+def _supported_agy_version():
+    if "1.5.18" in profile_transport.SUPPORTED_AGY_VERSIONS:
+        return "1.5.18"
+    return sorted(profile_transport.SUPPORTED_AGY_VERSIONS)[0]
+
+
 def _write_fake_agy(bin_dir, log_path, route, *, mode="preflight_ok_gen_fail"):
     git_exe = shutil.which("git") or "/usr/bin/git"
+    version = _supported_agy_version()
+    label_base, label = _fake_model_label(route)
     script = (
         "#!/usr/bin/env python3\n"
         "import json, os, stat, subprocess, sys\n"
         f"LOG = {str(log_path)!r}\n"
         f"MODEL = {route.model!r}\n"
         f"EFFORT = {route.effort!r}\n"
+        f"VERSION = {version!r}\n"
+        f"LABEL_BASE = {label_base!r}\n"
+        f"LABEL = {label!r}\n"
         f"MODE = {mode!r}\n"
         f"GIT = {git_exe!r}\n"
         "cwd = os.getcwd()\n"
@@ -59,16 +81,16 @@ def _write_fake_agy(bin_dir, log_path, route, *, mode="preflight_ok_gen_fail"):
         "    sys.exit(1)\n"
         "args = sys.argv[1:]\n"
         "if args == ['--version']:\n"
-        "    print('agy 1.0.0-test')\n"
+        "    print(f'agy {VERSION}')\n"
         "    sys.exit(0)\n"
         "if args == ['models']:\n"
-        "    print(f'{MODEL}\\tTest Model (High)')\n"
+        "    print(f'{MODEL}\\t{LABEL}')\n"
         "    sys.exit(0)\n"
         "if '--print' in args and '/model' in args:\n"
         "    print(json.dumps({\n"
         "        'status': 'SUCCESS', 'num_turns': 0,\n"
         "        'command': {'name': '/model', 'data': {\n"
-        "            'id': MODEL, 'label': 'Test Model (High)', 'effort': EFFORT, 'is_default': False\n"
+        "            'id': MODEL, 'label': LABEL, 'effort': EFFORT, 'is_default': False\n"
         "        }},\n"
         "    }))\n"
         "    sys.exit(0)\n"
@@ -77,7 +99,7 @@ def _write_fake_agy(bin_dir, log_path, route, *, mode="preflight_ok_gen_fail"):
         "        'status': 'SUCCESS', 'num_turns': 0,\n"
         "        'command': {'name': '/usage', 'data': {'groups': [{\n"
         "            'name': 'primary',\n"
-        "            'description': 'Models within this group: Test Model.',\n"
+        "            'description': f'Models within this group: {LABEL_BASE}.',\n"
         "            'buckets': [\n"
         "                {'id': 'w1', 'window': 'weekly', 'remaining_fraction': 0.9, 'reset_time': '2026-12-01T00:00:00Z'},\n"
         "                {'id': 'h1', 'window': '5h', 'remaining_fraction': 0.8, 'reset_time': '2026-11-27T12:00:00Z'},\n"
@@ -168,6 +190,7 @@ def _wait_for_exit(inv_dir, timeout=30.0):
 
 
 def _good_transport_result(route, text):
+    _label_base, label = _fake_model_label(route)
     return {
         "ok": True,
         "outcome": "success",
@@ -183,7 +206,7 @@ def _good_transport_result(route, text):
         "observed_init_model": route.model,
         "observed_planner_model": route.model,
         "observed_response_model": route.model,
-        "observed_display_name": "Test Model (High)",
+        "observed_display_name": label,
         "agent": "default",
         "permission_mode": "default",
         "num_turns": 1,
@@ -241,7 +264,7 @@ class ProfileWorkerLifecycleTests(unittest.TestCase):
             model_cwd = calls[4]["cwd"]
             self.assertNotEqual(preflight_cwd, model_cwd)
             self.assertEqual(os.path.dirname(preflight_cwd), os.path.dirname(model_cwd))
-            self.assertEqual(calls[4]["entries"], [])
+            self.assertEqual(calls[4]["entries"], [".agents"])
             scratch_parent = os.path.dirname(preflight_cwd)
             self.assertFalse(os.path.exists(scratch_parent))
 
@@ -450,8 +473,8 @@ class ProfileWorkerLifecycleTests(unittest.TestCase):
                 raise RuntimeError("stop after capture")
 
             with profile.use_profile("zf1-annot"):
-                rc = profile_probes.probe_transport(
-                    root=str(root), role="feature", base=env, invoker=fake_invoker
+                rc = profile_probes.run_probe_transport(
+                    str(root), "feature", base=env, invoker=fake_invoker
                 )
             self.assertNotEqual(rc, 0)
             self.assertEqual(captured["mode"], 0o700)
