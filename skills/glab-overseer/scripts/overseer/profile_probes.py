@@ -4,19 +4,18 @@ Uses `route_preflight.inspect_agy(role)` as the sole model/account metadata
 source and persists sanitized per-role/command state under a private profile
 namespace separate from legacy `survey.json` and `models.json`.
 
-Strict tool-free `probe-transport` execution depends on a reusable strict
-generic route invocation helper to be supplied by the next scoped unit
-(`STRICT_ROUTE_INVOKER` or explicit `invoker` argument). Until that helper is
-configured, `probe-transport` fails closed after preflight verification.
+Strict tool-free `probe-transport` execution uses `profile_transport.invoke_text`
+by default (`STRICT_ROUTE_INVOKER` or explicit `invoker` argument).
 """
 import math
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
 
-from . import env as E, paths, profile, route_preflight, store
+from . import env as E, paths, profile, profile_transport, route_preflight, store
 
 PREFLIGHT_TIMEOUT = 30
 TRANSPORT_TIMEOUT = 60
@@ -39,7 +38,7 @@ TRANSPORT_CHALLENGE_PROMPT = (
 #   and required verified metadata (model, effort, num_turns=1, used_tools=False,
 #   used_subagents=False, used_alternate=False, disable_slash_commands=True,
 #   use_g1_credits=False).
-STRICT_ROUTE_INVOKER = None
+STRICT_ROUTE_INVOKER = profile_transport.invoke_text
 
 FAILURE_MESSAGES = {
     "role_required": "an explicit agy --role is required under a routing profile",
@@ -47,11 +46,20 @@ FAILURE_MESSAGES = {
     "invalid_arguments": "invalid command arguments for active routing profile",
     "invalid_route": "unknown or invalid routing role",
     "unsupported_harness": "selected role does not use the agy harness",
+    "unsupported_version": "unsupported agy CLI version for strict transport",
     "missing_binary": "agy executable not found",
     "invalid_timeout": "invalid preflight or probe timeout",
     "timeout": "route preflight or transport probe timed out",
+    "supervisor_timeout": "agy transport timed out under supervisor watchdog",
+    "agy_print_timeout": "agy transport reported print_timeout",
+    "watchdog_error": "unable to establish safe Slurm allocation watchdog budget",
+    "auth_error": "agy authentication or credential error",
     "cli_error": "agy command failed",
+    "cli_error_unattributed": "agy reported an error with unverified origin",
+    "model_service_error": "model service or provider reported an error",
     "malformed_output": "malformed output from agy",
+    "missing_evidence": "missing or unreadable same-session generation evidence",
+    "invalid_workspace": "synthetic transport workspace failed safety validation",
     "model_not_found": "requested model not found in agy catalog",
     "model_mismatch": "selected model, label, or effort mismatch",
     "quota_missing": "selected model quota information is missing",
@@ -407,15 +415,32 @@ def run_auth_probe(root, role, *, base=None, timeout=PREFLIGHT_TIMEOUT):
     return 0, rec
 
 
-def _validate_transport_result(info, res):
+def _make_transport_challenge():
+    nonce = secrets.token_hex(8)
+    expected = "%s-%s" % (TRANSPORT_VERDICT, nonce)
+    prompt = (
+        "Synthetic transport verification only. Do not use any tools or subagents. "
+        "Reply with the exact single token: %s" % expected
+    )
+    return expected, prompt
+
+
+def _validate_transport_result(info, res, *, expected_verdict=None, require_evidence=None):
+    if require_evidence is None:
+        require_evidence = expected_verdict is not None
     if not isinstance(res, dict):
         return "malformed_output"
     if res.get("timed_out") is True:
+        cat = res.get("category")
+        if isinstance(cat, str) and cat in FAILURE_MESSAGES:
+            return cat
         return "timeout"
     if res.get("ok") is not True:
         return _normalize_category(res.get("category"), default="transport_error")
     session_id = res.get("session_id")
     if not isinstance(session_id, str) or not session_id.strip():
+        return "bad_session"
+    if require_evidence and not profile_transport.is_canonical_uuid(session_id):
         return "bad_session"
     model = res.get("model")
     if not isinstance(model, str) or not model.strip() or model != info.get("model"):
@@ -435,10 +460,66 @@ def _validate_transport_result(info, res):
         return "policy_violation"
     if res.get("use_g1_credits") is not False:
         return "policy_violation"
+    if require_evidence or "tool_steps" in res:
+        tool_steps = res.get("tool_steps")
+        if isinstance(tool_steps, bool) or not isinstance(tool_steps, int) or tool_steps != 0:
+            return "policy_violation"
+    if require_evidence or "transport" in res:
+        if res.get("transport") != "argv":
+            return "policy_violation"
+    if require_evidence or "role" in res:
+        if res.get("role") != info.get("role"):
+            return "model_mismatch"
+    if require_evidence or "harness" in res:
+        if res.get("harness") != info.get("harness") or res.get("harness") != "agy":
+            return "unsupported_harness"
+    if require_evidence or "executable" in res:
+        exe = res.get("executable")
+        if not isinstance(exe, str) or not exe.strip() or not os.path.isabs(exe):
+            return "missing_evidence"
+        if exe != info.get("executable"):
+            return "policy_violation"
+    if require_evidence or "version" in res:
+        ver = res.get("version")
+        if not isinstance(ver, str) or not ver.strip():
+            return "missing_evidence"
+        if ver != info.get("version") or not profile_transport.is_supported_version(ver):
+            return "unsupported_version"
+    if require_evidence or "agent" in res:
+        if res.get("agent") != profile_transport.STRICT_AGENT_NAME:
+            return "policy_violation"
+    if require_evidence or "permission_mode" in res:
+        if res.get("permission_mode") != profile_transport.STRICT_PERMISSION_MODE:
+            return "policy_violation"
+    if require_evidence:
+        init_model = res.get("observed_init_model")
+        planner_model = res.get("observed_planner_model")
+        response_model = res.get("observed_response_model")
+        display_name = res.get("observed_display_name")
+        if not all(isinstance(v, str) and v.strip() for v in (init_model, planner_model, response_model, display_name)):
+            return "missing_evidence"
+        if init_model != info.get("model") or planner_model != info.get("model"):
+            return "model_mismatch"
+        expected_resp = profile_transport.expected_response_models(info.get("model"), info.get("effort"))
+        if response_model not in expected_resp:
+            return "model_mismatch"
+        if not profile_transport.matches_display_name(
+            display_name,
+            info.get("effort"),
+            expected_label=info.get("model_label"),
+            model_slug=info.get("model"),
+        ):
+            return "model_mismatch"
+        elapsed = res.get("elapsed_seconds")
+        if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed) or elapsed < 0.0:
+            return "missing_evidence"
     text = res.get("text")
     if not isinstance(text, str) or not text.strip():
         return "empty_output"
-    if text.strip() != TRANSPORT_VERDICT:
+    target_verdict = TRANSPORT_VERDICT if expected_verdict is None else expected_verdict
+    if not isinstance(target_verdict, str) or not target_verdict.strip():
+        return "malformed_output"
+    if text.strip() != target_verdict:
         return "wrong_verdict"
     return None
 
@@ -460,6 +541,10 @@ def run_probe_transport(
     if not _is_known_role(active, role_val):
         rc, _ = _fail(root, active, role_val, "probe_transport", "invalid_route")
         return rc
+    prior_state = read_state(root, active, role_val, "probe_transport")
+    prior_session_id = prior_state.get("session_id") if isinstance(prior_state, dict) else None
+    if not isinstance(prior_session_id, str) or not prior_session_id.strip():
+        prior_session_id = None
     _invalidate_state(root, active, role_val, "probe_transport")
     info, allowance, err_cat = _inspect(role_val, base, preflight_timeout)
     if err_cat is not None:
@@ -474,12 +559,13 @@ def run_probe_transport(
         rc, _ = _fail(root, active, role_val, "probe_transport", "transport_helper_unavailable")
         return rc
     worker_env = E.worker_env(base)
+    expected_verdict, challenge_prompt = _make_transport_challenge()
     err_cat = None
     with tempfile.TemporaryDirectory(prefix="ovr-probe-") as cwd:
         try:
             res = helper(
                 dict(info),
-                TRANSPORT_CHALLENGE_PROMPT,
+                challenge_prompt,
                 cwd=cwd,
                 env=worker_env,
                 timeout=t_timeout,
@@ -500,11 +586,16 @@ def run_probe_transport(
     if err_cat is not None:
         rc, _ = _fail(root, active, role_val, "probe_transport", err_cat)
         return rc
-    bad_cat = _validate_transport_result(info, res)
+    bad_cat = _validate_transport_result(
+        info, res, expected_verdict=expected_verdict, require_evidence=True
+    )
+    if bad_cat is None and prior_session_id is not None and res.get("session_id") == prior_session_id:
+        bad_cat = "bad_session"
     if bad_cat is not None:
         rc, _ = _fail(root, active, role_val, "probe_transport", bad_cat)
         return rc
     capabilities = {
+        "transport": res["transport"],
         "argv_prompt": True,
         "text_only": True,
         "no_tools": True,
@@ -512,8 +603,45 @@ def run_probe_transport(
         "disable_slash_commands": True,
         "use_g1_credits_false": True,
         "single_turn_verdict": True,
+        "nonce_verified": True,
+        "agent": res["agent"],
+        "permission_mode": res["permission_mode"],
+        "executable": res["executable"],
+        "version": res["version"],
+        "model": res["model"],
+        "effort": res["effort"],
     }
-    rec = _preflight_record(active, "probe_transport", info, allowance, extra={"capabilities": capabilities})
+    transport_evidence = {
+        "transport": res["transport"],
+        "role": res["role"],
+        "harness": res["harness"],
+        "selected_model": res["model"],
+        "selected_effort": res["effort"],
+        "observed_init_model": res["observed_init_model"],
+        "observed_planner_model": res["observed_planner_model"],
+        "observed_response_model": res["observed_response_model"],
+        "observed_display_name": res["observed_display_name"],
+        "session_id": res["session_id"],
+        "executable": res["executable"],
+        "version": res["version"],
+        "agent": res["agent"],
+        "permission_mode": res["permission_mode"],
+        "num_turns": res["num_turns"],
+        "tool_steps": res["tool_steps"],
+        "elapsed_seconds": float(res["elapsed_seconds"]),
+    }
+    rec = _preflight_record(
+        active,
+        "probe_transport",
+        info,
+        allowance,
+        extra={
+            "session_id": res["session_id"],
+            "elapsed_seconds": float(res["elapsed_seconds"]),
+            "capabilities": capabilities,
+            "transport_evidence": transport_evidence,
+        },
+    )
     _write_state(root, active, role_val, "probe_transport", rec)
     print("profile: %s" % clean_text(active))
     print("role: %s" % clean_text(rec["role"]))
