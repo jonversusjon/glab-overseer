@@ -24,9 +24,21 @@ def _text(val):
 
 
 def _fraction(val):
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not (0.0 <= val <= 1.0):
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 <= val <= 1.0) or not math.isfinite(val):
         raise PreflightError("malformed_output", "invalid quota remaining_fraction")
     return float(val)
+
+
+def _timeout(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise PreflightError("invalid_timeout", "invalid preflight timeout")
+    try:
+        t = float(val)
+    except OverflowError:
+        raise PreflightError("invalid_timeout", "invalid preflight timeout") from None
+    if not math.isfinite(t) or t <= 0.0 or t > 2_000_000:
+        raise PreflightError("invalid_timeout", "invalid preflight timeout")
+    return t
 
 
 def _run(exe, args, env, timeout):
@@ -43,9 +55,10 @@ def _builtin(exe, route, name, env, timeout):
         "--model", route.model, "--effort", route.effort, "--settings", _SETTINGS,
         "--output-format", "json", "--print", f"/{name}",
     ]
+    raw = _run(exe, argv, env, timeout)
     try:
-        payload = json.loads(_run(exe, argv, env, timeout))
-    except json.JSONDecodeError:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
         raise PreflightError("malformed_output", "invalid json from agy built-in") from None
     if not isinstance(payload, dict) or not isinstance(payload.get("status"), str):
         raise PreflightError("malformed_output", "malformed agy built-in envelope")
@@ -96,6 +109,7 @@ def _parse_groups(data, label):
 
 
 def inspect_agy(role, *, base=None, timeout=30):
+    timeout = _timeout(timeout)
     try:
         route = routes.resolve(role)
     except ValueError:
@@ -110,16 +124,20 @@ def inspect_agy(role, *, base=None, timeout=30):
     if not version:
         raise PreflightError("malformed_output", "empty agy version output")
     lines = [ln.split("\t") for ln in _run(exe, ["models"], env, timeout).splitlines() if ln.strip()]
-    if not lines or any(len(p) < 2 or not p[0] or not p[1].strip() for p in lines):
+    if not lines or any(len(p) < 2 or not p[0].strip() or not p[1].strip() for p in lines):
         raise PreflightError("malformed_output", "malformed agy models catalog")
-    if route.model not in {p[0] for p in lines}:
+    matches = [p for p in lines if p[0] == route.model]
+    if not matches:
         raise PreflightError("model_not_found", "requested model not in agy catalog")
+    if len(matches) != 1:
+        raise PreflightError("malformed_output", "duplicate requested model in agy catalog")
+    catalog_label = matches[0][1].strip()
     mdata = _builtin(exe, route, "model", env, timeout)
     if not all(_text(mdata.get(k)) for k in ("id", "label", "effort")) or not isinstance(mdata.get("is_default"), bool):
         raise PreflightError("malformed_output", "malformed agy /model data")
-    if mdata["id"] != route.model or mdata["effort"] != route.effort:
-        raise PreflightError("model_mismatch", "selected model or effort mismatch")
-    selected_group, groups = _parse_groups(_builtin(exe, route, "usage", env, timeout), mdata["label"])
+    if mdata["id"] != route.model or mdata["effort"] != route.effort or mdata["label"].strip() != catalog_label:
+        raise PreflightError("model_mismatch", "selected model, label, or effort mismatch")
+    selected_group, groups = _parse_groups(_builtin(exe, route, "usage", env, timeout), catalog_label)
     return {
         "role": role, "harness": route.harness, "model": mdata["id"], "model_label": mdata["label"],
         "effort": mdata["effort"], "executable": exe, "version": version,
