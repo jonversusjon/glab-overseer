@@ -8,11 +8,12 @@ import platform
 import sys
 import tempfile
 
-from . import adapters, env as E, models, paths, store
+from . import adapters, env as E, models, paths, profile, profile_probes, store
 
 QUERY_TIMEOUT = 20
 PROBE_TIMEOUT = 180
 TOOLS = ("claude", "agy", "gh", "git", "sbatch", "squeue", "scontrol", "sacct", "sinfo")
+PROFILE_TOOLS = ("agy", "gh", "git", "sbatch", "squeue", "scontrol", "sacct", "sinfo")
 SLURM_TOOLS = ("sbatch", "squeue", "scontrol", "sacct", "sinfo")
 UNKNOWN = "unknown"
 KEY_WARNING = ("LLM API-key variables are present; `claude` bills a present key instead of the "
@@ -86,16 +87,20 @@ def _auth_probe(family, found, base, timeout, record):
 
 
 def collect(root, base=None, probe_auth=False, timeout=QUERY_TIMEOUT):
+    active = profile.active_profile()
+    if active and probe_auth:
+        raise ValueError("profile auth preflight requires an explicit agy role")
+    tool_names = PROFILE_TOOLS if active else TOOLS
     base = dict(os.environ if base is None else base)
     senv = E.supervisor_env(base)
     slurm_off = E.slurm_disabled(base)
     found = {}
-    for t in TOOLS:
+    for t in tool_names:
         p = E.resolve_exe(t, base.get("PATH", ""))
         if p:
             found[t] = p
     tools = {}
-    for t in TOOLS:
+    for t in tool_names:
         if t not in found:
             tools[t] = {"found": False, "path": None, "version": None}
         elif slurm_off and t in SLURM_TOOLS:
@@ -126,7 +131,9 @@ def collect(root, base=None, probe_auth=False, timeout=QUERY_TIMEOUT):
         "llm_key_vars": keys,
         "warnings": [KEY_WARNING] if keys else [],
     }
-    if probe_auth:
+    if active:
+        survey["profile"] = active
+    elif probe_auth:
         rm = models.load_valid(root)
         survey["auth_probe"] = {f: _auth_probe(f, found, base, PROBE_TIMEOUT, rm) for f in adapters.FAMILIES}
     return survey
@@ -154,10 +161,44 @@ def _existing(root):
 def configure_survey(p):
     p.add_argument("--probe-auth", action="store_true",
                    help="ask each CLI a one-line question to record how it authenticates")
+    p.add_argument("--role", default=None,
+                   help="routing role to preflight with --probe-auth (required with --routing-profile)")
 
 
 def run_survey(args):
     root = paths.find_root(args.root)
+    active = profile.active_profile()
+    role = getattr(args, "role", None)
+    if active:
+        with store.ProjectLock(root, "survey"):
+            rec = None
+            if args.probe_auth:
+                rc, rec = profile_probes.run_auth_probe(root, role)
+                if rc != 0:
+                    return rc
+            elif role is not None:
+                return profile_probes.record_invalid_arguments(root, "survey", role)
+            s = collect(root, probe_auth=False)
+            old = _existing(root)
+            for k in ("transport", "auth_probe"):  # keep legacy probe state in its own namespace
+                if k in old and k not in s:
+                    s[k] = old[k]
+            _write(root, s, "survey")
+        for w in s["warnings"]:
+            sys.stderr.write("warning: %s\n" % w)
+        print("slurm usable: %s" % s["slurm"]["usable"])
+        print("tools found: %s" % ", ".join(t for t in s["tools"] if s["tools"][t]["found"]))
+        if rec is not None:
+            print("auth preflight: verified (role=%s, model=%s, effort=%s, quota_group=%s)" % (
+                profile_probes.clean_text(rec["role"]),
+                profile_probes.clean_text(rec["model"]),
+                profile_probes.clean_text(rec["effort"]),
+                profile_probes.clean_text(rec["selected_quota_group"]),
+            ))
+        print("wrote %s" % _survey_path(root))
+        return 0
+    if role is not None:
+        raise ValueError("--role is only supported when a routing profile is active")
     with store.ProjectLock(root, "survey"):
         s = collect(root, probe_auth=args.probe_auth)
         old = _existing(root)
@@ -173,8 +214,19 @@ def run_survey(args):
     return 0
 
 
+def configure_probe_transport(p):
+    p.add_argument("--role", default=None,
+                   help="routing role to probe (required with --routing-profile)")
+
+
 def run_probe_transport(args):
     root = paths.find_root(args.root)
+    role = getattr(args, "role", None)
+    if profile.active_profile():
+        with store.ProjectLock(root, "probe-transport"):
+            return profile_probes.run_probe_transport(root, role)
+    if role is not None:
+        raise ValueError("--role is only supported when a routing profile is active")
     base = dict(os.environ)
     with store.ProjectLock(root, "probe-transport"):
         survey = _existing(root)

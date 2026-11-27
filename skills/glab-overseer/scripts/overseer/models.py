@@ -4,7 +4,7 @@ import os
 import re
 import sys
 
-from . import env as E, paths, store
+from . import env as E, paths, profile, profile_probes, store
 
 CLAUDE_ROLES = {"plan": "opus", "code": "sonnet", "review": "haiku"}
 FAMILIES = ("claude", "google")
@@ -158,12 +158,23 @@ def resolve(root, host, refresh=False, base=None, today=None):
 
 
 def configure(p):
-    p.add_argument("--host", required=True, choices=list(FAMILIES))
+    p.add_argument("--host", default=None, choices=list(FAMILIES),
+                   help="host family (required outside a routing profile)")
     p.add_argument("--refresh", action="store_true", help="re-resolve even if models.json is current")
+    p.add_argument("--role", default=None,
+                   help="routing role to inspect (required with --routing-profile)")
 
 
 def run(args):
     root = paths.find_root(args.root)
+    role = getattr(args, "role", None)
+    if profile.active_profile():
+        with store.ProjectLock(root, "models"):
+            return profile_probes.run_models(root, role, host=args.host)
+    if role is not None:
+        raise ModelError("--role is only supported when a routing profile is active")
+    if not args.host:
+        raise ModelError("--host is required (claude or google)")
     with store.ProjectLock(root, "models"):
         rec, warnings = resolve(root, args.host, args.refresh)
     for w in warnings:

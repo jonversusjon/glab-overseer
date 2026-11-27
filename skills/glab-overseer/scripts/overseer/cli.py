@@ -130,7 +130,8 @@ def _run_unlock(args):
 register("plan", "validate, approve, show or split a plan", _configure_plan, _run_plan)
 register("unlock", "force-remove a stale project lock (records an event)", _configure_unlock, _run_unlock)
 register("survey", "probe the host and repository", survey.configure_survey, survey.run_survey)
-register("probe-transport", "probe stdin and --json-schema support of each CLI", None, survey.run_probe_transport)
+register("probe-transport", "probe stdin and --json-schema support of each CLI",
+         survey.configure_probe_transport, survey.run_probe_transport)
 register("models", "resolve model roles for a host", models.configure, models.run)
 register("slurm-handshake", "verify that batch jobs see this project root", slurm.configure_handshake, slurm.run_handshake)
 register("dispatch", "launch a unit attempt (code: worktree and author; job: command) on the chosen backend",
@@ -188,6 +189,9 @@ def main(argv=None):
         ap.error("unrecognized arguments: %s" % " ".join(extra))
     try:
         with profile.use_profile(args.routing_profile):
+            if (args.command == "models" and not profile.active_profile()
+                    and not args.host and getattr(args, "role", None) is None):
+                ap.error("the following arguments are required: --host")
             try:
                 return cmd["run"](args)
             except (store.LockHeld, store.LockAlive, store.UnlockBusy) as e:
