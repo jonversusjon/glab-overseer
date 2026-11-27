@@ -243,15 +243,10 @@ def _validate_preflight_info(role, info):
         return None, "malformed_output"
     if harness != "agy":
         return None, "unsupported_harness"
-    for key in ("model", "model_label", "effort", "executable", "selected_quota_group"):
+    for key in ("model", "model_label", "effort", "executable", "version", "selected_quota_group"):
         val = info.get(key)
         if not isinstance(val, str) or not val.strip():
             return None, "malformed_output"
-    if "version" not in info:
-        return None, "malformed_output"
-    version = info["version"]
-    if version is not None and (not isinstance(version, str) or not version.strip()):
-        return None, "malformed_output"
     groups = info.get("quota_groups")
     if not isinstance(groups, (list, tuple)):
         return None, "malformed_output"
@@ -273,36 +268,40 @@ def _validate_preflight_info(role, info):
     if not isinstance(buckets, dict):
         return None, "malformed_output"
     allowance = {}
-    has_positive = False
+    exhausted = False
     for win in ("weekly", "5h"):
-        b = buckets.get(win)
-        if b is None:
-            continue
+        if win not in buckets or buckets[win] is None:
+            return None, "quota_missing"
+        b = buckets[win]
         if not isinstance(b, dict):
             return None, "malformed_output"
-        frac = b.get("remaining_fraction")
-        if frac is None:
-            frac_f, pct = None, None
-        else:
-            if isinstance(frac, bool) or not isinstance(frac, (int, float)):
-                return None, "malformed_output"
-            frac_f = float(frac)
-            if not math.isfinite(frac_f) or frac_f < 0.0 or frac_f > 1.0:
-                return None, "malformed_output"
-            if frac_f == 0.0:
-                return None, "quota_exhausted"
-            pct = round(frac_f * 100.0, 1)
-            has_positive = True
-        reset_time = b.get("reset_time")
-        if reset_time is not None and not isinstance(reset_time, str):
+        if "remaining_fraction" not in b or b["remaining_fraction"] is None:
+            return None, "quota_missing"
+        frac = b["remaining_fraction"]
+        if isinstance(frac, bool) or not isinstance(frac, (int, float)):
             return None, "malformed_output"
+        if isinstance(frac, int):
+            if frac < 0 or frac > 1:
+                return None, "malformed_output"
+        elif not math.isfinite(frac) or frac < 0.0 or frac > 1.0:
+            return None, "malformed_output"
+        frac_f = float(frac)
+        if not math.isfinite(frac_f) or frac_f < 0.0 or frac_f > 1.0:
+            return None, "malformed_output"
+        reset_time = b.get("reset_time")
+        if not isinstance(reset_time, str) or not reset_time.strip():
+            return None, "malformed_output"
+        if frac_f == 0.0:
+            exhausted = True
+            continue
+        pct = round(frac_f * 100.0, 1)
         allowance[win] = {
             "remaining_fraction": frac_f,
             "remaining_percent": pct,
             "reset_time": reset_time,
         }
-    if not has_positive:
-        return None, "quota_missing"
+    if exhausted:
+        return None, "quota_exhausted"
     return allowance, None
 
 
