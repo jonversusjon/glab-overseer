@@ -77,103 +77,11 @@ def _active_profile():
 
 INVALID_ROLE = "_invalid"
 MISSING_ROLE = "_missing"
-_FALLBACK_ROLES = frozenset((
-    "author", "review", "reviewer", "judge", "fix", "fixer",
-    "reproduce", "reproducer", "plan", "planner",
-))
-
-
-def _names_from_collection(obj):
-    if isinstance(obj, (dict, list, tuple, set, frozenset)):
-        names = {k for k in obj if isinstance(k, str) and k.strip()}
-        return frozenset(names) if names else None
-    return None
-
-
-def _extract_role_names(obj):
-    if isinstance(obj, dict):
-        for key in ("roles", "routes", "role_routes"):
-            if key in obj:
-                names = _names_from_collection(obj[key])
-                if names:
-                    return names
-    else:
-        for attr in ("roles", "routes", "role_routes"):
-            sub = getattr(obj, attr, None)
-            if sub is not None:
-                names = _names_from_collection(sub)
-                if names:
-                    return names
-    return None
-
-
-def _known_roles(profile_name):
-    if isinstance(profile_name, str) and profile_name.strip():
-        pname = profile_name.strip()
-        for fn_name in ("roles_for", "role_names", "known_roles", "roles", "routes", "active_roles"):
-            fn = getattr(profile, fn_name, None)
-            if callable(fn):
-                for call_args in ((pname,), ()):
-                    try:
-                        res = fn(*call_args)
-                    except TypeError:
-                        continue
-                    except Exception:
-                        break
-                    names = _names_from_collection(res)
-                    if names:
-                        return names
-                    break
-        for fn_name in ("get_profile", "load_profile", "profile_spec", "spec",
-                        "current_profile", "active_spec", "active_profile_spec"):
-            fn = getattr(profile, fn_name, None)
-            if callable(fn):
-                for call_args in ((pname,), ()):
-                    try:
-                        res = fn(*call_args)
-                    except TypeError:
-                        continue
-                    except Exception:
-                        break
-                    names = _extract_role_names(res)
-                    if names:
-                        return names
-                    break
-        for val in vars(profile).values():
-            if isinstance(val, dict) and pname in val:
-                names = _extract_role_names(val[pname])
-                if names:
-                    return names
-    for mod in (profile, route_preflight):
-        for attr in ("ROLES", "KNOWN_ROLES", "VALID_ROLES", "ROLE_NAMES", "ROLE_ROUTES", "ROUTES"):
-            names = _names_from_collection(getattr(mod, attr, None))
-            if names:
-                return names
-    return None
 
 
 def _is_known_role(profile_name, role):
     role_val = _clean_role(role)
-    if role_val is None or not _SAFE_SLUG.match(role_val) or ".." in role_val:
-        return False
-    names = _known_roles(profile_name)
-    if names is not None:
-        return role_val in names
-    pname = profile_name.strip() if isinstance(profile_name, str) and profile_name.strip() else None
-    for mod in (profile, route_preflight):
-        for fn_name in ("route_for", "resolve_role", "get_route", "role_route", "resolve_route", "lookup_role"):
-            fn = getattr(mod, fn_name, None)
-            if callable(fn):
-                attempts = ((role_val,), (pname, role_val), (role_val, pname)) if pname else ((role_val,),)
-                for call_args in attempts:
-                    try:
-                        res = fn(*call_args)
-                    except TypeError:
-                        continue
-                    except Exception:
-                        return False
-                    return res is not None
-    return role_val in _FALLBACK_ROLES
+    return role_val is not None and role_val in profile.PROFILE_ROLES
 
 
 def _persist_role(profile_name, role, category=None):
@@ -249,20 +157,22 @@ def read_state(root, profile_name, role, command):
 
 
 def _ensure_private_probe_dir(root):
+    import stat
+
     base_dir = paths.ensure_state_dir(root)
     probe_dir = os.path.join(base_dir, "probes")
     try:
         os.mkdir(probe_dir, 0o700)
-    except FileExistsError:
         return probe_dir
-    try:
-        fd = os.open(probe_dir, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        try:
-            os.fchmod(fd, 0o700)
-        finally:
-            os.close(fd)
-    except OSError:
+    except FileExistsError:
         pass
+    st = os.lstat(probe_dir)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError("probe directory is not a real directory")
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        raise OSError("probe directory has unexpected owner")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        raise OSError("probe directory permissions are not private")
     return probe_dir
 
 
@@ -270,14 +180,6 @@ def _write_state_file(root, active, role, command, record):
     path = state_path(root, active, role, command)
     _ensure_private_probe_dir(root)
     store.write_json_atomic(path, record)
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        try:
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
     return path
 
 
@@ -334,16 +236,17 @@ def _fail(root, active, role, command, category):
 
 
 def _validate_preflight_info(role, info):
-    if not isinstance(info, dict):
+    if not isinstance(info, dict) or info.get("role") != role:
         return None, "malformed_output"
-    for key in ("role", "harness", "model", "model_label", "effort", "executable", "selected_quota_group"):
+    harness = info.get("harness")
+    if not isinstance(harness, str) or not harness.strip():
+        return None, "malformed_output"
+    if harness != "agy":
+        return None, "unsupported_harness"
+    for key in ("model", "model_label", "effort", "executable", "selected_quota_group"):
         val = info.get(key)
         if not isinstance(val, str) or not val.strip():
             return None, "malformed_output"
-    if info["role"] != role:
-        return None, "malformed_output"
-    if info["harness"] != "agy":
-        return None, "unsupported_harness"
     if "version" not in info:
         return None, "malformed_output"
     version = info["version"]
@@ -353,40 +256,43 @@ def _validate_preflight_info(role, info):
     if not isinstance(groups, (list, tuple)):
         return None, "malformed_output"
     selected = info["selected_quota_group"]
-    matches = []
+    matched = None
+    seen = set()
     for g in groups:
         if not isinstance(g, dict):
             return None, "malformed_output"
         gname = g.get("name")
-        if not isinstance(gname, str) or not gname.strip():
+        if not isinstance(gname, str) or not gname.strip() or gname in seen:
             return None, "malformed_output"
+        seen.add(gname)
         if gname == selected:
-            matches.append(g)
-    if len(matches) > 1:
-        return None, "malformed_output"
-    if len(matches) == 0:
+            matched = g
+    if matched is None:
         return None, "quota_missing"
-    buckets = matches[0].get("buckets")
+    buckets = matched.get("buckets")
     if not isinstance(buckets, dict):
         return None, "malformed_output"
     allowance = {}
+    has_positive = False
     for win in ("weekly", "5h"):
-        if win not in buckets or buckets[win] is None:
+        b = buckets.get(win)
+        if b is None:
             continue
-        b = buckets[win]
         if not isinstance(b, dict):
             return None, "malformed_output"
         frac = b.get("remaining_fraction")
         if frac is None:
-            frac_f = None
-            pct = None
+            frac_f, pct = None, None
         else:
             if isinstance(frac, bool) or not isinstance(frac, (int, float)):
                 return None, "malformed_output"
             frac_f = float(frac)
             if not math.isfinite(frac_f) or frac_f < 0.0 or frac_f > 1.0:
                 return None, "malformed_output"
+            if frac_f == 0.0:
+                return None, "quota_exhausted"
             pct = round(frac_f * 100.0, 1)
+            has_positive = True
         reset_time = b.get("reset_time")
         if reset_time is not None and not isinstance(reset_time, str):
             return None, "malformed_output"
@@ -395,6 +301,8 @@ def _validate_preflight_info(role, info):
             "remaining_percent": pct,
             "reset_time": reset_time,
         }
+    if not has_positive:
+        return None, "quota_missing"
     return allowance, None
 
 
@@ -418,7 +326,7 @@ def _inspect(role, base, timeout):
         return None, None, _normalize_category(getattr(e, "category", None), default="cli_error")
     except (TimeoutError, subprocess.TimeoutExpired):
         return None, None, "timeout"
-    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+    except Exception:
         return None, None, "cli_error"
     allowance, err_cat = _validate_preflight_info(role, info)
     if err_cat is not None:
@@ -566,13 +474,15 @@ def run_probe_transport(
     if helper is None or not callable(helper):
         rc, _ = _fail(root, active, role_val, "probe_transport", "transport_helper_unavailable")
         return rc
-    try:
-        with tempfile.TemporaryDirectory(prefix="ovr-probe-") as cwd:
+    worker_env = E.worker_env(base)
+    err_cat = None
+    with tempfile.TemporaryDirectory(prefix="ovr-probe-") as cwd:
+        try:
             res = helper(
                 dict(info),
                 TRANSPORT_CHALLENGE_PROMPT,
                 cwd=cwd,
-                env=E.worker_env(base),
+                env=worker_env,
                 timeout=t_timeout,
                 transport="argv",
                 text_only=True,
@@ -582,15 +492,14 @@ def run_probe_transport(
                 use_g1_credits=False,
                 allow_alternate=False,
             )
-    except route_preflight.PreflightError as e:
-        rc, _ = _fail(root, active, role_val, "probe_transport",
-                      _normalize_category(getattr(e, "category", None), default="transport_error"))
-        return rc
-    except (TimeoutError, subprocess.TimeoutExpired):
-        rc, _ = _fail(root, active, role_val, "probe_transport", "timeout")
-        return rc
-    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
-        rc, _ = _fail(root, active, role_val, "probe_transport", "transport_error")
+        except route_preflight.PreflightError as e:
+            err_cat = _normalize_category(getattr(e, "category", None), default="transport_error")
+        except (TimeoutError, subprocess.TimeoutExpired):
+            err_cat = "timeout"
+        except Exception:
+            err_cat = "transport_error"
+    if err_cat is not None:
+        rc, _ = _fail(root, active, role_val, "probe_transport", err_cat)
         return rc
     bad_cat = _validate_transport_result(info, res)
     if bad_cat is not None:
