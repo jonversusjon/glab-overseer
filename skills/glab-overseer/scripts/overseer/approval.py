@@ -253,18 +253,29 @@ def _verified_plan(root, plan_id, plan, approval):
     for rev in revs:
         if not isinstance(rev, dict) or not isinstance(rev.get("children"), list):
             raise ApprovalError("malformed revision in plan %s" % plan_id)
-        if rev.get("revision_digest") != revision_digest(approval["digest"], rev):
+        try:
+            expected = revision_digest(approval["digest"], rev)
+        except (KeyError, TypeError) as e:
+            raise ApprovalError("malformed revision %s of plan %s: %s" % (rev.get("seq"), plan_id, e))
+        if rev.get("revision_digest") != expected:
             raise ApprovalError("revision %s of plan %s does not match its digest" % (rev.get("seq"), plan_id))
         parent = next((u for u in plan["units"] if u["id"] == rev.get("parent")), None)
         if parent is None:
             raise ApprovalError("revision %s of plan %s splits unknown unit %r"
                                 % (rev.get("seq"), plan_id, rev.get("parent")))
+        if not all(isinstance(c, dict) for c in rev["children"]):
+            raise ApprovalError("revision %s of plan %s has a malformed child entry" % (rev.get("seq"), plan_id))
         try:
             check_split(parent, rev["children"])
         except OwnerStop as e:
             raise ApprovalError("revision %s of plan %s fails its split checks: %s" % (rev.get("seq"), plan_id, e))
-        plan = apply_revision(plan, rev)
-        errors, _ = P.validate_plan(plan, require_binding=req_binding)
+        except (KeyError, TypeError, AttributeError) as e:
+            raise ApprovalError("revision %s of plan %s has malformed child data: %s" % (rev.get("seq"), plan_id, e))
+        try:
+            plan = apply_revision(plan, rev)
+            errors, _ = P.validate_plan(plan, require_binding=req_binding)
+        except (KeyError, TypeError, AttributeError) as e:
+            raise ApprovalError("revision %s of plan %s has malformed child data: %s" % (rev.get("seq"), plan_id, e))
         if errors:
             raise ApprovalError("revision %s of plan %s yields an invalid plan: %s"
                                 % (rev.get("seq"), plan_id, errors[0]))
@@ -273,8 +284,18 @@ def _verified_plan(root, plan_id, plan, approval):
 
 def effective_plan(root, plan_id):
     """The approved plan with all recorded splits applied (verified; see `_verified_plan`)."""
-    eff, _ = _verify_stored(root, plan_id)
-    return eff
+    if profile.active_profile() is not None:
+        eff, _ = _verify_stored(root, plan_id)
+        return eff
+    paths.check_id(plan_id, "plan id")
+    plan = store.read_json(_p(root, plan_id, "plan.json"))
+    approval = store.read_json(_p(root, plan_id, "approval.json"), None)
+    if not isinstance(plan, dict) or not isinstance(approval, dict):
+        raise ApprovalError("plan %s has no approval" % plan_id)
+    if "routing_profile" in plan or "routing_binding" in plan:
+        eff, _ = _verify_stored(root, plan_id)
+        return eff
+    return _verified_plan(root, plan_id, plan, approval)
 
 
 def find_plan_for_unit(root, unit_id):
@@ -299,6 +320,7 @@ def _build_children(parent, spec):
     items = spec.get("children") if isinstance(spec, dict) else spec
     if not isinstance(items, list) or not items:
         raise PlanStateError("split spec needs a non-empty list of children")
+    active = profile.active_profile()
     kids = []
     for item in items:
         if not isinstance(item, dict):
@@ -308,17 +330,19 @@ def _build_children(parent, spec):
             raise PlanStateError("child unit id %r does not match %s" % (cid, paths.ID_PATTERN))
         if item.get("kind", parent["kind"]) != parent["kind"]:
             raise OwnerStop("child %s changes the unit kind of %s" % (cid, parent["id"]))
-        for rk in ("author_role", "review_role"):
-            if rk in item:
-                if parent["kind"] != "code" or profile.active_profile() is None:
-                    raise OwnerStop("child %s may not set %s" % (cid, rk))
-                if item[rk] != parent.get(rk):
-                    raise OwnerStop("child %s changes %s of %s" % (cid, rk, parent["id"]))
+        if active is not None:
+            for rk in ("author_role", "review_role"):
+                if rk in item:
+                    if parent["kind"] != "code":
+                        raise OwnerStop("child %s may not set %s" % (cid, rk))
+                    if item[rk] != parent.get(rk):
+                        raise OwnerStop("child %s changes %s of %s" % (cid, rk, parent["id"]))
         if not (isinstance(item.get("outputs"), list) and item["outputs"]):
             raise PlanStateError("child %s must declare outputs as a non-empty list" % cid)
         ppred = dict((o["path"], o) for o in parent["outputs"])
         raw = dict((k, copy.deepcopy(parent[k])) for k in _INHERIT if k in parent)
-        raw.update(copy.deepcopy(item))
+        raw.update(copy.deepcopy(item) if active is not None else
+                   dict((k, copy.deepcopy(v)) for k, v in item.items() if k not in ("author_role", "review_role")))
         raw["title"] = item.get("title") or "%s (%s)" % (parent["title"], cid)
         outs = []
         for o in item["outputs"]:
