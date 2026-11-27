@@ -321,13 +321,43 @@ def _validate_author_checkpoint(ps, chk, inv_path, plan_id, unit_id, attempt, in
                 return "profile_state.json checkpoint session_id mismatch for failed %s invocation in attempt %d" % (inv_kind, attempt)
         elif not isinstance(chk_sid, str) or not hmac.compare_digest(chk_sid.encode("utf-8"), sid.encode("utf-8")):
             return "profile_state.json checkpoint session_id mismatch for failed %s invocation in attempt %d" % (inv_kind, attempt)
-    cp_path = os.path.join(inv_path, "checkpoint.json")
-    if os.path.lexists(cp_path):
-        if os.path.islink(cp_path):
-            return "checkpoint.json must not be a symlink for %s invocation in attempt %d" % (inv_kind, attempt)
-        cp_disk = X._load(cp_path)
-        if cp_disk is X.BAD or not isinstance(cp_disk, dict) or cp_disk != chk:
+    import stat
+
+    if not isinstance(inv_path, str) or not inv_path:
+        return "missing invocation directory for %s invocation in attempt %d" % (inv_kind, attempt)
+    inv_dir = os.path.normpath(inv_path)
+    try:
+        inv_st = os.lstat(inv_dir)
+    except OSError:
+        return "missing or inaccessible invocation directory for %s invocation in attempt %d" % (inv_kind, attempt)
+    if not stat.S_ISDIR(inv_st.st_mode):
+        return "invocation directory must be a regular directory for %s invocation in attempt %d" % (inv_kind, attempt)
+    loaded = {}
+    for name in ("checkpoint.json", "intent.json", "exit.json"):
+        path = os.path.join(inv_dir, name)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return "missing or inaccessible %s for %s invocation in attempt %d" % (name, inv_kind, attempt)
+        if stat.S_ISLNK(st.st_mode):
+            return "%s must not be a symlink for %s invocation in attempt %d" % (name, inv_kind, attempt)
+        if not stat.S_ISREG(st.st_mode):
+            return "%s must be a regular file for %s invocation in attempt %d" % (name, inv_kind, attempt)
+        data = X._load(path)
+        if data is X.BAD or not isinstance(data, dict):
+            return "%s is unreadable or invalid for %s invocation in attempt %d" % (name, inv_kind, attempt)
+        if name == "checkpoint.json" and data != chk:
             return "checkpoint.json is unreadable or inconsistent with profile_state.json in attempt %d" % attempt
+        loaded[name] = data
+    intent = loaded["intent.json"]
+    if not X._valid_intent(intent, inv_dir) or intent.get("kind") != inv_kind:
+        return "intent.json is invalid or mismatched for %s invocation in attempt %d" % (inv_kind, attempt)
+    ex = loaded["exit.json"]
+    if not X._exit_matches(ex, intent):
+        return "exit.json is invalid or does not match intent.json for %s invocation in attempt %d" % (inv_kind, attempt)
+    if ok_flag and (type(ex.get("rc")) is not int or ex.get("rc") != 0
+                    or ex.get("signal") is not None or ex.get("error") is not None):
+        return "exit.json does not confirm clean success for %s invocation in attempt %d" % (inv_kind, attempt)
     return None
 
 
