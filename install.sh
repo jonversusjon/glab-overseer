@@ -3,9 +3,15 @@
 #
 #   install.sh [--claude-dir D] [--agy-dir D] [--only claude|agy] [--link] [--dry-run] [--uninstall]
 #
-# D is a skills root: the skill lands in D/glab-overseer. Defaults: ~/.claude/skills and
-# ~/.gemini/config/skills. A directory is replaced or removed only when it holds the
-# .glab-overseer-install marker that this script wrote.
+# D is a skills root: the skill lands in D/glab-overseer. The Claude default is ~/.claude/skills.
+# The Antigravity default is detected, first match wins:
+#   1. ~/.gemini/antigravity-cli/skills exists            (agy 1.5.x)
+#   2. ~/.gemini/config/skills exists                     (older agy)
+#   3. ~/.gemini/antigravity-cli exists                   (agy 1.5.x, skills dir not yet created)
+#   4. otherwise ~/.gemini/config/skills
+# --agy-dir overrides the detection. The chosen root and the reason are printed.
+# A directory is replaced or removed only when it holds the .glab-overseer-install marker
+# that this script wrote.
 set -eu
 
 NAME=glab-overseer
@@ -14,7 +20,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 SRC="$HERE/skills/$NAME"
 
 claude_dir="${HOME:-}/.claude/skills"
-agy_dir="${HOME:-}/.gemini/config/skills"
+agy_dir=""
+agy_why=""
 only=""
 link=0
 dry=0
@@ -28,7 +35,7 @@ die() { echo "install.sh: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --claude-dir) [ $# -ge 2 ] || die "--claude-dir needs a directory"; claude_dir=$2; shift 2 ;;
-    --agy-dir) [ $# -ge 2 ] || die "--agy-dir needs a directory"; agy_dir=$2; shift 2 ;;
+    --agy-dir) [ $# -ge 2 ] || die "--agy-dir needs a directory"; agy_dir=$2; agy_why="given by --agy-dir"; shift 2 ;;
     --only) [ $# -ge 2 ] || die "--only needs claude or agy"; only=$2; shift 2 ;;
     --link) link=1; shift ;;
     --dry-run) dry=1; shift ;;
@@ -38,6 +45,18 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$only" in ""|claude|agy) ;; *) die "--only must be claude or agy" ;; esac
+if [ -z "$agy_dir" ] && [ -n "${HOME:-}" ]; then
+  g="$HOME/.gemini"
+  if [ -d "$g/antigravity-cli/skills" ]; then
+    agy_dir="$g/antigravity-cli/skills"; agy_why="found existing ~/.gemini/antigravity-cli/skills (agy 1.5.x)"
+  elif [ -d "$g/config/skills" ]; then
+    agy_dir="$g/config/skills"; agy_why="found existing ~/.gemini/config/skills"
+  elif [ -d "$g/antigravity-cli" ]; then
+    agy_dir="$g/antigravity-cli/skills"; agy_why="~/.gemini/antigravity-cli exists (agy 1.5.x) but its skills directory does not yet"
+  else
+    agy_dir="$g/config/skills"; agy_why="no agy 1.5.x state found, using the older default ~/.gemini/config/skills"
+  fi
+fi
 NL=$(printf '\nx'); NL=${NL%x}
 CR=$(printf '\rx'); CR=${CR%x}
 for d in "$claude_dir" "$agy_dir"; do
@@ -47,6 +66,8 @@ done
 [ -f "$SRC/SKILL.md" ] || die "cannot find $SRC/SKILL.md; run install.sh from a checkout"
 
 abs() { case "$1" in /*) printf '%s\n' "${1%/}" ;; *) printf '%s\n' "$PWD/${1%/}" ;; esac; }
+
+[ "$only" = claude ] || echo "antigravity skills root: $agy_dir ($agy_why)"
 
 targets=""
 [ "$only" = agy ] || targets="$(abs "$claude_dir")/$NAME"
