@@ -206,13 +206,16 @@ def _next_call_dir(rdir):
     return max(nums or [0]) + 1
 
 
-def _call(root, rdir, rd, wt, purpose, family, model, task, survey, timeout, sids_fn):
-    """One reviewer call: intent recorded before it runs, result after. Returns the call record."""
+def _call(root, rdir, rd, wt, purpose, family, model, task, survey, timeout, sids_fn, harness=None):
+    """One reviewer call: intent recorded before it runs, result after. Returns the call record.
+
+    `harness` is the CLI that runs the model; it defaults to the family's own binary."""
+    harness = adapters.BINARY[family] if harness is None else harness
     seq = _next_call_dir(rdir)
     cdir = os.path.join(rdir, "c%d" % seq)
     os.mkdir(cdir)
-    call = {"seq": seq, "purpose": purpose, "family": family, "model": model, "dir": "c%d" % seq,
-            "state": "started", "classification": None, "session_id": None, "reason": None}
+    call = {"seq": seq, "purpose": purpose, "family": family, "harness": harness, "model": model,
+            "dir": "c%d" % seq, "state": "started", "classification": None, "session_id": None, "reason": None}
     sroot = os.path.join(os.path.dirname(os.path.dirname(rdir)), "scratch")
     os.makedirs(sroot, exist_ok=True)
     scratch = tempfile.mkdtemp(prefix="review-", dir=sroot)
@@ -221,7 +224,8 @@ def _call(root, rdir, rd, wt, purpose, family, model, task, survey, timeout, sid
         if os.path.commonpath([rw, rs]) == rw:
             raise ReviewError("scratch directory %s is inside the judged worktree" % scratch)
         try:
-            inv = adapters.prepare(family, "reviewer", model, task, scratch, task_dir=cdir, survey=survey, schema=REVIEW_SCHEMA)
+            inv = adapters.prepare(family, "reviewer", model, task, scratch, task_dir=cdir, survey=survey, schema=REVIEW_SCHEMA,
+                                  harness=harness)
         except ValueError as e:
             call.update(state="failed", classification="CONFIG", reason="prepare failed: %s" % e)
             _update_round(root, rdir, lambda r: r["calls"].append(call))
@@ -236,7 +240,7 @@ def _call(root, rdir, rd, wt, purpose, family, model, task, survey, timeout, sid
     for name in ("stdout", "stderr"):
         with open(os.path.join(cdir, name + ".txt"), "w", encoding="utf-8") as f:
             f.write(r[name])
-    res = adapters.parse_result(family, r["rc"], r["stdout"], r["stderr"])
+    res = adapters.parse_result(family, r["rc"], r["stdout"], r["stderr"], harness=harness)
     call.update(rc=r["rc"], timed_out=r["timed_out"], session_id=res["session_id"], classification=res["classification"],
                 reason=res["reason"], schema_flag=inv["schema_flag"])
     review = None
@@ -326,6 +330,11 @@ def _run_review(root, plan_id, unit, retry, timeout, max_chars):
         roles = models.roles_for(cache, other)
         if roles is None:
             raise ReviewError("the reviewer family %s is unavailable in models.json (%s)" % (other, cache["choices"][other].get("reason")))
+        # Only a Claude reviewer served through agy (google host) has a harness other than its binary.
+        primary_harness = adapters.BINARY[other]
+        if other == "claude" and roles.get("review_harness") == "agy" and host == "google":
+            primary_harness = "agy"
+        cli_model = roles.get("review_cli") if isinstance(roles.get("review_cli"), str) and roles.get("review_cli") else None
         rounds = _rounds(adir)
         for R0, rdir0, rd0 in rounds:  # persist orphaned round directories as aborted records
             if not os.path.exists(os.path.join(rdir0, "round.json")):
@@ -361,8 +370,9 @@ def _run_review(root, plan_id, unit, retry, timeout, max_chars):
             with open(os.path.join(rdir, "input.md"), "w", encoding="utf-8") as f:
                 f.write(text)
             rd = {"round": R, "candidate": cand, "base": j["base"], "host": host, "reviewer_family": other,
-                  "model": roles["review"], "time": store.utc_now(), "state": "started", "retried": False,
-                  "same_family_fallback": False, "calls": [], "verdict": None}
+                  "model": roles["review"], "harness": primary_harness, "time": store.utc_now(),
+                  "state": "started", "retried": False, "same_family_fallback": False, "cli_fallback": False,
+                  "calls": [], "verdict": None}
             store.write_json_atomic(os.path.join(rdir, "round.json"), rd)
             st = approval.load_unit_state(root, plan_id, unit["id"])
             st["counters"]["review_rounds"] = R
@@ -373,38 +383,46 @@ def _run_review(root, plan_id, unit, retry, timeout, max_chars):
             for name in sorted(os.listdir(rdir), key=lambda x: (len(x), x)):
                 if re.match(r"^c[0-9]+$", name) and name not in known:
                     rd["calls"].append({"seq": int(name[1:]), "purpose": "orphan", "dir": name, "state": "failed",
-                                        "classification": "ORPHANED", "session_id": None, "family": other, "model": roles["review"],
+                                        "classification": "ORPHANED", "session_id": None, "family": other, "model": roles["review"], "harness": primary_harness,
                                         "reason": "call directory had no recorded call (interrupted before it was recorded)"})
             rd.update(retried=True, state="started")
             store.write_json_atomic(os.path.join(rdir, "round.json"), rd)
         sids_fn = lambda: author_sessions(root, plan_id, unit["id"], n, host)
         survey = W._survey(root)
     task = INSTRUCTIONS + text
-    plans = [("retry" if reuse else "primary", other, roles["review"])]
+    plans = [("retry" if reuse else "primary", other, roles["review"], primary_harness)]
     while plans:
-        purpose, fam, model = plans.pop(0)
-        c = _call(root, rdir, rd, wt, purpose, fam, model, task, survey, timeout, sids_fn)
+        purpose, fam, model, harness = plans.pop(0)
+        c = _call(root, rdir, rd, wt, purpose, fam, model, task, survey, timeout, sids_fn, harness)
         rd = _obj(os.path.join(rdir, "round.json"))
         if c["state"] == "ok":
             store.write_json_atomic(os.path.join(rdir, "review.json"), c["review"])
-            rd = _update_round(root, rdir, lambda r: r.update(state="complete", verdict=c["review"]["verdict"]))
+            rd = _update_round(root, rdir, lambda r: r.update(state="complete", verdict=c["review"]["verdict"],
+                                                              harness=c["harness"], model=c["model"]))
             break
-        if c["classification"] in ("QUOTA", "AUTH") and fam != host and not rd["same_family_fallback"]:
-            hroles = models.roles_for(cache, host)
-            if hroles:
-                why = "%s from %s %s" % (c["classification"], fam, model)
-                rd = _update_round(root, rdir, lambda r: r.update(same_family_fallback=True, fallback_reason=why))
-                plans.append(("fallback", host, hroles["review"]))
+        if c["classification"] in ("QUOTA", "AUTH") and fam != host:
+            why = "%s from %s %s via %s" % (c["classification"], fam, model, harness)
+            if harness == "agy" and cli_model and not rd.get("cli_fallback") and not rd["same_family_fallback"]:
+                rd = _update_round(root, rdir, lambda r: r.update(cli_fallback=True, cli_fallback_reason=why))
+                plans.append(("cli-fallback", fam, cli_model, "claude"))
+                continue
+            if not rd["same_family_fallback"]:
+                hroles = models.roles_for(cache, host)
+                if hroles:
+                    rd = _update_round(root, rdir, lambda r: r.update(same_family_fallback=True, fallback_reason=why))
+                    plans.append(("fallback", host, hroles["review"], adapters.BINARY[host]))
     else:
         rd = _update_round(root, rdir, lambda r: r.update(state="failed"))
     with store.ProjectLock(root, "review"):
         store.append_event(root, "review_round_finished", plan_id=plan_id, unit_id=unit["id"], round=R,
                            state=rd["state"], verdict=rd["verdict"], candidate=cand,
-                           same_family_fallback=rd["same_family_fallback"])
+                           same_family_fallback=rd["same_family_fallback"], cli_fallback=bool(rd.get("cli_fallback")))
     last_call = rd["calls"][-1]
     return {"round": R, "state": rd["state"], "verdict": rd["verdict"], "candidate": cand,
             "reviewer_family": last_call["family"], "model": last_call["model"],
+            "harness": last_call.get("harness") or adapters.BINARY[last_call["family"]],
             "session_id": last_call["session_id"], "same_family_fallback": rd["same_family_fallback"],
+            "cli_fallback": bool(rd.get("cli_fallback")),
             "findings": len(_obj(os.path.join(rdir, "review.json"))["findings"]) if rd["state"] == "complete" else None,
             "reason": None if rd["state"] == "complete" else last_call.get("reason") or last_call.get("classification")}
 
