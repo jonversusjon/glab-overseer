@@ -79,9 +79,13 @@ The host family writes code; the other family reviews. The supervisor resolves n
 | | orchestrate | write code | review |
 |---|---|---|---|
 | Claude Code host | `opus` | `sonnet` | newest Google flash |
-| Antigravity host | newest argon-tier | newest argon-tier | Claude `haiku` |
+| Antigravity host (Google) | newest Carbon-high (argon or pro if no Carbon) | newest Hydrogen-high (the plan model if no Hydrogen) | newest Claude Opus-high served through `agy -p` (Sonnet-high if no Opus) |
 
-On a confirmed quota or auth failure of the reviewer, the supervisor retries once with the host family's small model in a fresh session and labels the round `same_family_fallback`. Authors never switch family. Say so in the report whenever a fallback occurred. Host-specific: in Claude Code the supervisor runs `claude -p`; in Antigravity it runs `agy -p`. Both are launched headless by the supervisor, never by you.
+Antigravity host choices. Plan is the newest `carbon-high` model, falling back to the newest argon or pro model. Code defaults to the newest `hydrogen-high` model, falling back to the plan model. Neon models are recognised but never chosen by default. Pick the code model with `overseer.py models --host google --google-code hydrogen|carbon|orchestrator`: `hydrogen` is the default, `carbon` uses the plan model, `orchestrator` uses the listed "Orchestrator (Carbon)" entry. The choice is stored in `.overseer/models.json` (`choices.google.google_code`) and `models` prints it as `(code: NAME)`. Changing it re-resolves; `--refresh` re-resolves anyway. An existing `models.json` from before these defaults keeps working until you run `models --refresh`.
+
+Reviewer order on the Antigravity host. The reviewer is still the Claude family. It runs first through `agy -p` with the newest Claude Opus-high (Sonnet-high if agy lists no Opus). On a confirmed QUOTA or AUTH failure of that call the supervisor retries once through `claude -p` with `haiku` and labels the round `cli_fallback`. If that also fails with QUOTA or AUTH, it retries once with the host family's small model and labels the round `same_family_fallback`. If agy lists no Claude model, `models` warns and the reviewer stays on `claude -p` with `haiku`, so a QUOTA or AUTH failure goes straight to the same-family fallback. Other failures (timeout, transient service) trigger no fallback; use `review U --retry`.
+
+On the Claude Code host the reviewer retries once with the host family's small model in a fresh session on a confirmed QUOTA or AUTH failure, labeled `same_family_fallback`. Authors never switch family. Say so in the report whenever any fallback occurred. The Claude Code host behaviour and the `zf1-annot` routing profile are unchanged by the Antigravity defaults. Host-specific: in Claude Code the supervisor runs `claude -p`; in Antigravity it runs `agy -p` (and `claude -p` only for the retry above). Both are launched headless by the supervisor, never by you.
 
 ## 6. UNCERTAIN work (D4)
 

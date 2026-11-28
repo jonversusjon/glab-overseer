@@ -18,7 +18,7 @@ A unit is READY when every unit in `needs` is closed. A code unit is closed when
 
 `resolve UNIT --as done|failed --reason TEXT --evidence TEXT` settles an UNCERTAIN attempt (see SKILL.md section 6). It refuses `done` for code units and when predicates fail or failure evidence exists.
 
-`review`, `reproduce`, `dispositions`, `fix`, `nonvacuous`: see `review.md`.
+`review`, `reproduce`, `dispositions`, `fix`, `nonvacuous`: see `review.md`. Model roles and the Antigravity defaults (`models --host google --google-code hydrogen|carbon|orchestrator`) are in SKILL.md section 5; `fix` uses the host's code model as resolved there.
 
 **pr units.** A `kind: "pr"` unit has no worker: `dispatch` (with or without `--unit`) never launches it or allocates an attempt, and `judge`, `resolve`, `review`, `fix`, `reproduce`, `dispositions`, `nonvacuous` and `merge` refuse it with an error. When its needs are closed, `next` prints `pr U`. `pr U` reads `head_branch` and `base_branch` from origin (`git ls-remote`) before any write and refuses when either is missing or when `head_sha` is set and does not match; it never pushes. It then creates the pull request with the unit's base, head, title and body (as a draft exactly when `draft` is true), or reconciles the open one that carries the unit marker; an open pull request without the marker or with another base is refused. It reads the pull request back and refuses on any mismatch, writes `units/U/pr.json`, and closes the unit. `next` then prints `tracker U: run `issues close`` while the unit's issue is open, so the path is `pr U`, then `issues close U --comment TEXT`. The supervisor never merges the pull request.
 
