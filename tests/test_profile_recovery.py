@@ -1,5 +1,6 @@
 """Recovery through fresh CLI processes. Every provider invocation is a local recorder."""
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -45,9 +46,10 @@ class WorkerRecoveryTests(unittest.TestCase):
         first = self.author()
         self.stopped()
         before = len(self.f.events())
-        self.f.cli("dispatch", "--after-quota", ok=None)
-        self.f.cli("dispatch", "--unit", "feature", ok=False)
-        self.fix(ok=False)
+        self.assertEqual(self.f.cli("dispatch", "--after-quota").stdout, "")
+        refused = self.f.cli("dispatch", "--unit", "feature", ok=False)
+        self.assertIn("explicit same-task recovery required", refused.stderr)
+        self.assertIn("explicit same-task recovery required", self.fix(ok=False).stderr)
         self.assertEqual(len(self.f.events()), before)
         self.f.mode("ok")
         self.f.cli("dispatch", "--unit", "feature", "--after-quota")
@@ -96,6 +98,101 @@ class WorkerRecoveryTests(unittest.TestCase):
         self.f.cli("dispositions", "feature", "--state", ok=False)
         self.f.cli("review", "feature", ok=False)
         self.assertEqual(len(self.f.events()), calls)
+
+    def test_failed_author_retry_hits_cap(self):
+        self.f.mode("auth")
+        self.author()
+        self.f.cli("dispatch", "--unit", "feature", "--after-quota")
+        self.f.wait_exit(attempt=2)
+        count = len(self.f.events())
+        self.assertIn(
+            "attempts cap",
+            self.f.cli(
+                "dispatch", "--unit", "feature", "--after-quota", ok=False
+            ).stderr,
+        )
+        self.assertEqual(len(self.f.events()), count)
+        self.assert_routes(2)
+
+    def test_failed_fixer_retry_hits_cap(self):
+        self.failed_fixer()
+        seq = json.loads(self.fix("--after-quota").stdout)["invocation"]
+        self.f.wait_exit("fixer", seq=seq)
+        count = len(self.f.events())
+        self.assertIn("attempts cap", self.fix("--after-quota", ok=False).stderr)
+        self.assertEqual(len(self.f.events()), count)
+        self.assert_routes(3)
+
+    def test_author_retry_refuses_different_persisted_task_or_model(self):
+        self.f.mode("auth")
+        inv = self.author()
+        count = len(self.f.events())
+        files = [
+            inv / n
+            for n in ("task.md", "intent.json", "profile_state.json", "checkpoint.json")
+        ]
+        saved = [f.read_bytes() for f in files]
+        for field in ("task", "model"):
+            with self.subTest(field=field):
+                intent, state, cp = [json.loads(raw) for raw in saved[1:]]
+                if field == "task":
+                    files[0].write_bytes(b"different author task")
+                    intent["task_sha256"] = hashlib.sha256(
+                        files[0].read_bytes()
+                    ).hexdigest()
+                else:
+                    intent["model"] = cp["model"] = state["requested"]["model"] = (
+                        "gemini-4-carbon-high"
+                    )
+                    state["checkpoint"] = cp
+                for path, obj in zip(files[1:], (intent, state, cp)):
+                    path.write_text(json.dumps(obj))
+                res = self.f.cli(
+                    "dispatch", "--unit", "feature", "--after-quota", ok=False
+                )
+                self.assertIn("preserve the failed worker", res.stderr)
+                for path, raw in zip(files, saved):
+                    path.write_bytes(raw)
+                self.assertEqual(len(self.f.events()), count)
+                self.assertFalse((self.f.state / "attempts/a2").exists())
+
+    def test_damaged_terminal_records_never_resume_or_start_review(self):
+        self.f.mode("auth")
+        inv = self.author()
+        count = len(self.f.events())
+        for name, replacement in (
+            ("checkpoint.json", None),
+            ("profile_state.json", "{"),
+            ("exit.json", None),
+            ("task.md", "different"),
+            ("checkpoint.json", "{}"),
+            ("intent.json", None),
+        ):
+            with self.subTest(record=name, replacement=replacement):
+                path = inv / name
+                before = path.read_bytes()
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_text(replacement)
+                try:
+                    self.f.cli(
+                        "dispatch", "--unit", "feature", "--after-quota", ok=False
+                    )
+                    self.f.cli("review", "feature", ok=False)
+                    self.assertEqual(len(self.f.events()), count)
+                finally:
+                    path.write_bytes(before)
+
+    def test_nonretryable_worker_calls_for_owner_split(self):
+        self.answer.write_text("not a patch")
+        self.author()
+        detail = json.loads(self.f.cli("next", "--json").stdout)[0]["detail"]
+        self.assertIn("owner-directed plan split", detail)
+        count = len(self.f.events())
+        res = self.f.cli("dispatch", "--unit", "feature", "--after-quota", ok=False)
+        self.assertIn("owner-directed plan split", res.stderr)
+        self.assertEqual(len(self.f.events()), count)
 
     def assert_routes(self, count):
         calls = model_calls(self.f)

@@ -436,7 +436,7 @@ def _unit_action(root, plan, u, st, free, after_quota=False):
             return "stop", str(e)
         if failure:
             inv, _, cp = failure
-            return "stop", "%s checkpointed (%s); explicitly recover this worker" % (inv["seq"], cp["category"])
+            return "stop", profile_recovery.checkpoint_reason(inv, cp)
     adir = paths.attempt_dir(root, pid, uid, n) if X._int(n) else None
     invs = [X.invocation_status(i["path"], False)["state"] for i in X.iter_invocations(root, pid, uid) if i["attempt"] == n]
     if not X._int(n) or all(s in ("NOT_LAUNCHED", "LAUNCH_FAILED") for s in invs):

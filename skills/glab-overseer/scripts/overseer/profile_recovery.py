@@ -90,6 +90,13 @@ def latest_checkpoint(root, plan_id, uid):
     return None
 
 
+def checkpoint_reason(inv, cp):
+    checkpoint = "worker %s checkpointed (%s)" % (inv["seq"], cp.get("category"))
+    if cp.get("retry_same_route") is True and cp.get("category") in RETRYABLE:
+        return checkpoint + ": explicit same-task recovery required"
+    return checkpoint + ": automatic continuation is closed; evaluate an owner-directed plan split"
+
+
 def retry_token(root, plan_id, uid, kind, task_digest, route, explicit, cap):
     failure = latest_checkpoint(root, plan_id, uid)
     if not failure:
@@ -98,8 +105,7 @@ def retry_token(root, plan_id, uid, kind, task_digest, route, explicit, cap):
         return None
     inv, intent, cp = failure
     if not explicit or cp.get("retry_same_route") is not True or cp.get("category") not in RETRYABLE:
-        raise RecoveryError("worker %s checkpointed (%s): explicit same-task recovery required"
-                            % (inv["seq"], cp.get("category")))
+        raise RecoveryError(checkpoint_reason(inv, cp))
     if (kind != inv["kind"] or task_digest != intent.get("task_sha256")
             or any(intent.get(k) != route[k] for k in ROUTE_FIELDS)):
         raise RecoveryError("retry must preserve the failed worker's task, role and route")

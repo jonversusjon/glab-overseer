@@ -93,6 +93,15 @@ class ProfileDispositionTests(unittest.TestCase):
                 "unhashable candidate": lambda x: x.update(candidate=[]),
                 "wrong round": lambda x: x.update(round=77),
                 "boolean round": lambda x: x.update(round=True),
+                "missing evidence path": lambda x: x["dispositions"]["F1"].update(
+                    evidence=["absent.txt"]
+                ),
+                "absolute evidence path": lambda x: x["dispositions"]["F1"].update(
+                    evidence=[str(path)]
+                ),
+                "parent traversal evidence": lambda x: x["dispositions"]["F1"].update(
+                    evidence=["../other/evidence"]
+                ),
                 "unexpected finding": lambda x: x["dispositions"].update(
                     F3={"ruling": "dismissed", "evidence": [], "note": ""}
                 ),
