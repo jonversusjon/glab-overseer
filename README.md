@@ -46,7 +46,7 @@ cd glab-overseer
 ./install.sh
 ```
 
-This copies the skill into `~/.claude/skills/glab-overseer` and `~/.gemini/config/skills/glab-overseer`. Run `./install.sh` again after a `git pull` to update. Options: `--only claude` or `--only agy` installs one; `--link` installs symlinks into the checkout so a `git pull` updates the skill directly; `--claude-dir` and `--agy-dir` choose other skill roots; `--dry-run` shows what would change; `--uninstall` removes the installed copies. The installer only touches directories it created. Details: `skills/glab-overseer/references/install.md`.
+This copies the skill into `~/.claude/skills/glab-overseer` and into the Antigravity skills root, which is detected: `~/.gemini/antigravity-cli/skills` if it exists (agy 1.5.x), else `~/.gemini/config/skills` if it exists, else `~/.gemini/antigravity-cli/skills` when `~/.gemini/antigravity-cli` exists, else `~/.gemini/config/skills`. `--agy-dir` overrides this, and the installer prints the root it chose and why. For a maintained checkout, install with `--link` and update with `git pull` in that checkout; do not update by editing an installed copy. Do not `--link` into the checkout the supervisor is editing, or the supervisor modifies itself. Without `--link`, run `./install.sh` again after a `git pull`. Options: `--only claude` or `--only agy` installs one; `--link` installs symlinks into the checkout so a `git pull` updates the skill directly; `--claude-dir` and `--agy-dir` choose other skill roots; `--dry-run` shows what would change; `--uninstall` removes the installed copies. The installer only touches directories it created. Details: `skills/glab-overseer/references/install.md`.
 
 ## Quick start
 
