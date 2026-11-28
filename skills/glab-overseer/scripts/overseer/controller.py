@@ -378,11 +378,26 @@ def merge_unit(root, plan_id, unit):
 def _review_action(adir, plan, cand, reasons=()):
     rounds = R._rounds(adir)
     cap = plan["caps"]["review_rounds"]
-    if rounds and any("reviewer session id" in r for r in reasons):  # dispositions cannot repair an invalid reviewer session
-        return ("review", "") if len(rounds) < cap else ("stop", "review round r%d used a non-independent reviewer session at the cap" % rounds[-1][0])
+    profiled = R.is_profiled_plan(plan, rounds)
     if not rounds:
+        if profiled and reasons and not any("no review round" in r for r in reasons):
+            return "stop", reasons[0]
         return "review", ""
     num, rdir, rd = rounds[-1]
+    if profiled:
+        if rd.get("state") != "complete":
+            return "stop", R.profiled_failure_stop_reason(num, rd)
+        eq = R.equivalent_candidates(adir, cand)
+        if rd.get("candidate") not in eq:
+            return ("review", "") if len(rounds) < cap else ("stop", "review cap reached: profiled release requires independent review")
+        if reasons and not any(("disposition" in r or "finding " in r) for r in reasons):
+            return "stop", reasons[0]
+        disp = _dict(os.path.join(rdir, "dispositions.json"))
+        if not disp or disp.get("candidate") not in eq:
+            return "dispositions", "round r%d" % num
+        return ("fix", "round r%d" % num) if len(rounds) < cap else ("stop", "review cap reached with blocking findings: profiled release requires independent review")
+    if any("reviewer session id" in r for r in reasons):  # dispositions cannot repair an invalid reviewer session
+        return ("review", "") if len(rounds) < cap else ("stop", "review round r%d used a non-independent reviewer session at the cap" % rounds[-1][0])
     if rd.get("state") != "complete":
         return ("review", "--retry") if not rd.get("retried") else (
             ("review", "") if len(rounds) < cap else ("stop", "review round r%d has no verdict at the cap" % num))
@@ -413,6 +428,15 @@ def _unit_action(root, plan, u, st, free, after_quota=False):
     active = X.active_invocations(root, pid, uid, False)
     if active:
         return "wait", "%s %s" % (active[0]["seq"], active[0]["status"]["state"])
+    if plan.get("routing_profile") == "zf1-annot" and u["kind"] == "code":
+        from . import profile_recovery
+        try:
+            failure = profile_recovery.latest_checkpoint(root, pid, uid)
+        except profile_recovery.RecoveryError as e:
+            return "stop", str(e)
+        if failure:
+            inv, _, cp = failure
+            return "stop", profile_recovery.checkpoint_reason(inv, cp)
     adir = paths.attempt_dir(root, pid, uid, n) if X._int(n) else None
     invs = [X.invocation_status(i["path"], False)["state"] for i in X.iter_invocations(root, pid, uid) if i["attempt"] == n]
     if not X._int(n) or all(s in ("NOT_LAUNCHED", "LAUNCH_FAILED") for s in invs):

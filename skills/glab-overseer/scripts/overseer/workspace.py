@@ -16,7 +16,7 @@ cooperative (C20): a worker with the same uid could tamper with `.git`.
 import os
 import re
 
-from . import adapters, approval, env as E, execution as X, models, paths, slurm, store
+from . import adapters, approval, env as E, execution as X, models, paths, profile, slurm, store
 
 MAX_BLOB = 5 * 1024 * 1024
 GIT_TIMEOUT = 60
@@ -50,7 +50,7 @@ _OPT_WITH_VALUE = ("-c", "-C", "--git-dir", "--work-tree", "--namespace")
 # The git builtins the supervisor runs. An alias can never shadow a builtin, so any other subcommand (which git
 # would resolve through an alias or an external `git-<name>` program) is refused, and so is any alias definition.
 _ALLOWED_SUBCOMMANDS = frozenset((
-    "add", "branch", "cat-file", "checkout", "clone", "commit", "diff", "diff-tree", "fetch", "ls-files", "ls-remote",
+    "add", "apply", "branch", "cat-file", "checkout", "clone", "commit", "diff", "diff-tree", "fetch", "ls-files", "ls-remote",
     "ls-tree", "merge", "merge-base", "patch-id", "push", "rev-list", "rev-parse", "rm", "status",
     "symbolic-ref", "worktree"))  # no update-ref or reset: the supervisor never moves a ref or resets a branch by hand
 _FORCE_LONG = ("--force", "--force-with-lease", "--force-if-includes", "--mirror", "--prune", "--delete")
@@ -213,6 +213,9 @@ def _survey(root):
 
 def dispatch_code(root, plan_id, unit, after_quota=False):
     """Fetch the target, create the attempt worktree and launch the author with the host's code model."""
+    if profile.active_profile() == "zf1-annot":
+        from . import profile_worker
+        return profile_worker.dispatch_code(root, plan_id, unit, after_quota=after_quota)
     plan = approval.effective_plan(root, plan_id)
     uid = unit["id"]
     cache = models.load_valid(root)
@@ -272,8 +275,13 @@ def fixer_text(unit, prompt):
                         "- Stay within the scope above; never push, never change remotes, never rewrite or delete commits.", ""])
 
 
-def dispatch_fixer(root, plan_id, unit, prompt):
+def dispatch_fixer(root, plan_id, unit, prompt, after_quota=False):
     """Launch a fixer in the unit's current attempt worktree with the host family's code model."""
+    if profile.active_profile() == "zf1-annot":
+        from . import profile_worker
+        return profile_worker.dispatch_fixer(root, plan_id, unit, prompt, after_quota=after_quota)
+    if after_quota:
+        raise WorkspaceError("explicit fixer recovery requires a routing profile")
     approval.require_approval(root, plan_id)
     plan = approval.effective_plan(root, plan_id)
     uid = unit["id"]

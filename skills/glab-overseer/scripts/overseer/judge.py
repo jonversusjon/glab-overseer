@@ -14,7 +14,7 @@ import os
 import shutil
 import tempfile
 
-from . import approval, env as E, execution as X, paths, store, workspace as W
+from . import approval, env as E, execution as X, paths, profile, profile_recovery, store, workspace as W
 
 TEST_TIMEOUT = 1800
 VALIDATE_TIMEOUT = 300
@@ -375,6 +375,12 @@ def judge_unit(root, plan_id, unit, test_timeout=TEST_TIMEOUT):
     st, n, adir = _unit_attempt(root, plan_id, unit)
     invs = _invocations(root, plan_id, unit, n)
     cls, ev = execution_evidence(invs)
+    if unit["kind"] == "code" and profile.active_profile() == "zf1-annot" and cls in ("failure", "success"):
+        try:
+            relevant = [i for i in invs if not profile_recovery.never_executed(i)]
+            cls, ev = execution_evidence(profile_recovery.effective_workers(relevant))
+        except (profile_recovery.RecoveryError, JudgeError) as e:
+            cls, ev = "failure", dict(ev, reason=str(e))
     if unit["kind"] == "code":
         j = _judge_code(root, plan_id, unit, n, adir, cls, ev, test_timeout)
     else:
@@ -396,6 +402,19 @@ def valid_judgment(root, plan_id, unit, n=None):
     if not isinstance(j, dict) or j.get("status") not in EXIT:
         return None
     if unit["kind"] == "code":
+        if profile.active_profile() == "zf1-annot":
+            workers = _invocations(root, plan_id, unit, n)
+            intent = X._load(os.path.join(workers[-1]["path"], "intent.json")) if workers else None
+            if not isinstance(intent, dict) or intent.get("token") != j.get("invocation_token"):
+                return None
+            if j["status"] == "DONE":
+                try:
+                    relevant = [i for i in workers if not profile_recovery.never_executed(i)]
+                    cls, _ = execution_evidence(profile_recovery.effective_workers(relevant))
+                except (profile_recovery.RecoveryError, JudgeError):
+                    return None
+                if cls != "success":
+                    return None
         if not j.get("candidate"):
             return j if j["status"] != "DONE" else None
         try:

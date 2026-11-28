@@ -18,9 +18,10 @@ import os
 import re
 import shutil
 import socket
+import sys
 import tempfile
 
-from . import adapters, approval, env as E, execution as X, judge as J, models, paths, store, workspace as W
+from . import adapters, approval, env as E, execution as X, judge as J, models, paths, profile_review, store, workspace as W
 
 DEFAULT_TIMEOUT = 900.0
 MAX_INPUT = 150000
@@ -268,6 +269,8 @@ def _call(root, rdir, rd, wt, purpose, family, model, task, survey, timeout, sid
 @contextlib.contextmanager
 def unit_review_lock(root, plan_id, unit):
     """Per-unit review lock for a whole review command, created atomically in the attempt directory."""
+    if not isinstance(unit, dict) or not isinstance(unit.get("id"), str) or not unit["id"].strip():
+        raise ReviewError("unit must be a valid unit object with an id")
     n = approval.load_unit_state(root, plan_id, unit["id"])["counters"]["attempts"]
     if not X._int(n):
         raise ReviewError("unit %s has no attempt" % unit["id"])
@@ -290,12 +293,27 @@ def unit_review_lock(root, plan_id, unit):
             pass
 
 
+def is_profiled_plan(plan, rounds=()):
+    return profile_review.is_profiled_plan(plan, rounds)
+
+
+def profiled_failure_stop_reason(num, rd):
+    return profile_review.profiled_failure_stop_reason(num, rd)
+
+
 def run_review(root, plan_id, unit, retry=False, timeout=DEFAULT_TIMEOUT, max_chars=MAX_INPUT):
+    if profile_review.needs_profiled_mode(root, plan_id, review_mod=sys.modules[__name__]):
+        profile_review.resolve_profiled_unit(root, plan_id, unit, review_mod=sys.modules[__name__])
     with unit_review_lock(root, plan_id, unit):
         return _run_review(root, plan_id, unit, retry, timeout, max_chars)
 
 
 def _run_review(root, plan_id, unit, retry, timeout, max_chars):
+    if profile_review.needs_profiled_mode(root, plan_id, review_mod=sys.modules[__name__]):
+        return profile_review.run_profiled_review(
+            root, plan_id, unit, retry=retry, timeout=timeout, max_chars=max_chars,
+            review_mod=sys.modules[__name__],
+        )
     with store.ProjectLock(root, "review"):
         plan = approval.effective_plan(root, plan_id)
         j, n, adir, wt = _current(root, plan_id, unit)
@@ -449,6 +467,8 @@ def record_decision(root, plan_id, unit, text):
     if not (isinstance(text, str) and text.strip()):
         raise ReviewError("--orchestrator-decision needs non-blank text")
     plan = approval.effective_plan(root, plan_id)
+    if profile_review.needs_profiled_mode(root, plan_id, plan=plan, review_mod=sys.modules[__name__]):
+        raise ReviewError("orchestrator-alone decisions are disabled under an active routing profile; independent review is required")
     j, n, adir, wt = _current(root, plan_id, unit)
     done = len(_rounds(adir))
     if done < _cap(plan):
@@ -499,6 +519,13 @@ def review_state(root, plan_id, unit):
     def no(*reasons):
         return {"state": "NOT_ELIGIBLE", "reasons": list(reasons), "orchestrator_decision": False}
     plan = approval.effective_plan(root, plan_id)
+    try:
+        if profile_review.needs_profiled_mode(root, plan_id, plan=plan, review_mod=sys.modules[__name__]):
+            return profile_review.profiled_review_state(
+                root, plan_id, unit, plan=plan, review_mod=sys.modules[__name__],
+            )
+    except ReviewError as e:
+        return no(str(e))
     try:
         j, n, adir, wt = _current(root, plan_id, unit)
     except ReviewError as e:
@@ -735,6 +762,7 @@ def run_dispositions(args):
 def configure_fix(p):
     _plan_arg(p)
     p.add_argument("--prompt-file", required=True, metavar="F")
+    p.add_argument("--after-quota", action="store_true", help="explicitly retry the checkpointed fixer on its original route and task")
 
 
 def run_fix(args):
@@ -751,7 +779,7 @@ def run_fix(args):
         pid, unit = _unit(root, args)
         if unit["kind"] != "code":
             raise ReviewError("unit %s is not a code unit" % unit["id"])
-        rec = W.dispatch_fixer(root, pid, unit, text)
+        rec = W.dispatch_fixer(root, pid, unit, text, after_quota=args.after_quota)
     print(json.dumps({"plan": pid, "unit": unit["id"], "attempt": rec["attempt"], "invocation": rec["seq"]}, sort_keys=True))
     return 0
 

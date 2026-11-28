@@ -9,7 +9,7 @@ import argparse
 import json
 import sys
 
-from . import approval, controller, execution, judge, models, paths, plan as P, report, review, slurm, store, survey
+from . import approval, controller, execution, judge, models, paths, plan as P, profile, report, reserve, review, slurm, store, survey
 
 from . import github as _github  # noqa: E402
 
@@ -130,7 +130,8 @@ def _run_unlock(args):
 register("plan", "validate, approve, show or split a plan", _configure_plan, _run_plan)
 register("unlock", "force-remove a stale project lock (records an event)", _configure_unlock, _run_unlock)
 register("survey", "probe the host and repository", survey.configure_survey, survey.run_survey)
-register("probe-transport", "probe stdin and --json-schema support of each CLI", None, survey.run_probe_transport)
+register("probe-transport", "probe stdin and --json-schema support of each CLI",
+         survey.configure_probe_transport, survey.run_probe_transport)
 register("models", "resolve model roles for a host", models.configure, models.run)
 register("slurm-handshake", "verify that batch jobs see this project root", slurm.configure_handshake, slurm.run_handshake)
 register("dispatch", "launch a unit attempt (code: worktree and author; job: command) on the chosen backend",
@@ -153,6 +154,7 @@ register("nonvacuous", "check that the tests fail without the non-test changes",
          review.configure_nonvacuous, review.run_nonvacuous)
 register("merge", "integrate the target, push, squash-merge the pull request and close the unit",
          controller.configure_merge, controller.run_merge)
+register("adjudicate", "request explicit advisory reserve judgment on a named dispute", reserve.configure, reserve.run)
 register("next", "print the eligible actions derived from disk (no network)", controller.configure_next, controller.run_next)
 register("report", "write the evidence report (report.md and report.json)", report.configure, report.run)
 _github.register_commands(register)
@@ -166,6 +168,7 @@ def _stub(name):
 def build_parser():
     ap = argparse.ArgumentParser(prog="overseer.py", description="glab-overseer supervisor")
     ap.add_argument("--root", default=None, help="project root (default: git toplevel, else cwd)")
+    ap.add_argument("--routing-profile", default=None, help="routing profile name (e.g. zf1-annot)")
     sub = ap.add_subparsers(dest="command", metavar="COMMAND", title="commands")
     for name, c in COMMANDS.items():
         sp = sub.add_parser(name, help=c["help"], description=c["help"])
@@ -186,17 +189,27 @@ def main(argv=None):
     if extra:
         ap.error("unrecognized arguments: %s" % " ".join(extra))
     try:
-        return cmd["run"](args)
-    except (store.LockHeld, store.LockAlive, store.UnlockBusy) as e:
+        with profile.use_profile(args.routing_profile):
+            if not profile.active_profile():
+                if (args.command in ("models", "survey", "probe-transport")
+                        and getattr(args, "role", None) is not None):
+                    ap.error("--role is only supported when a routing profile is active")
+                if args.command == "models" and not args.host:
+                    ap.error("the following arguments are required: --host")
+            try:
+                return cmd["run"](args)
+            except (store.LockHeld, store.LockAlive, store.UnlockBusy) as e:
+                _err("error: %s" % e)
+            except (approval.ApprovalError, approval.PlanStateError, P.PlanError,
+                    paths.InvalidId, paths.UnsafePath, ValueError, OSError) as e:
+                _err("error: %s" % e)
+            except approval.OwnerStop as e:
+                _err(str(e))
+                try:
+                    store.append_event(paths.find_root(args.root), "OWNER_STOP", command=args.command,
+                                       reason=str(e).split("OWNER_STOP: ", 1)[-1])
+                except OSError:
+                    pass
+    except ValueError as e:
         _err("error: %s" % e)
-    except (approval.ApprovalError, approval.PlanStateError, P.PlanError,
-            paths.InvalidId, paths.UnsafePath, ValueError, OSError) as e:
-        _err("error: %s" % e)
-    except approval.OwnerStop as e:
-        _err(str(e))
-        try:
-            store.append_event(paths.find_root(args.root), "OWNER_STOP", command=args.command,
-                               reason=str(e).split("OWNER_STOP: ", 1)[-1])
-        except OSError:
-            pass
     return 1
