@@ -75,6 +75,17 @@ class SkillTests(unittest.TestCase):
         for c in LOOP:
             self.assertRegex(text, r"overseer\.py %s\b|`%s`" % (c, c))
 
+    def test_models_section_documents_google_host_defaults(self):
+        text = read("SKILL.md")
+        sec = text[text.index("## 5. Models"):text.index("## 6.")]
+        for needle in ("Carbon", "Hydrogen", "Orchestrator", "--google-code", "models.json", "--refresh",
+                       "agy -p", "claude -p", "haiku", "cli_fallback", "same_family_fallback", "zf1-annot"):
+            self.assertIn(needle, sec, needle)
+        self.assertRegex(sec, r"Claude Opus-high served through `agy -p`")
+        rev = read("references", "review.md")
+        for needle in ("agy -p", "claude -p", "haiku", "same_family_fallback", "--refresh"):
+            self.assertIn(needle, rev, needle)
+
     def test_every_command_named_exists_in_help(self):
         top = help_text()
         names = set(re.findall(r"^    ([a-z][a-z-]*)\s", top, re.M))
