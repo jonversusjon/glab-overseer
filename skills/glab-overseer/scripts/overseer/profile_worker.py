@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from . import approval, env as E, execution as X, paths, profile, profile_transport, route_preflight, routes, store, workspace as W
+from . import approval, env as E, execution as X, paths, profile, profile_recovery, profile_transport, route_preflight, routes, store, workspace as W
 
 PROFILE_NAME = "zf1-annot"
 DEFAULT_INVOKE_TIMEOUT = 600
@@ -21,11 +21,6 @@ _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
 _INDEX_RE = re.compile(r"^index ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})(?: (100644|100755))?$")
 _CODE_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-_RETRYABLE_CATEGORIES = frozenset((
-    "quota_exhausted", "rate_limited", "auth_error", "timeout", "watchdog_error",
-    "cli_error", "cli_error_unattributed", "transport_error", "network_error",
-    "transient_error", "preflight_error",
-))
 _DIFF_CONTRACT = (
     "## Response contract",
     "- Respond ONLY with a strict unified diff (raw or inside one ```diff code fence) with no prose outside it.",
@@ -163,7 +158,7 @@ def build_fixer_task(unit, prompt):
     return text
 
 
-def _launch_profiled(root, plan_id, uid, n, kind, binding, role, route, ws, wt, task_text):
+def _launch_profiled(root, plan_id, uid, n, kind, binding, role, route, ws, wt, task_text, retry_of):
     entry = _entry_script()
     py_exe = os.path.abspath(sys.executable)
     task_hash = _sha256_text(task_text)
@@ -178,6 +173,9 @@ def _launch_profiled(root, plan_id, uid, n, kind, binding, role, route, ws, wt, 
         "task_sha256": task_hash,
         "worker_request": "worker_request.json",
     }
+
+    if retry_of:
+        extra_intent["retry_of"] = retry_of
 
     def prepare(inv):
         task_path = os.path.join(inv, "task.md")
@@ -222,6 +220,11 @@ def dispatch_code(root, plan_id, unit, after_quota=False):
     except WorkerError as e:
         raise W.WorkspaceError(e.message)
     task_text = build_author_task(approved_unit)
+    chosen = dict(profile=binding["profile"], supervisor_commit=binding["supervisor_commit"],
+                  profile_digest=binding["profile_digest"], role=role, harness=route.harness,
+                  model=route.model, effort=route.effort)
+    retry_of = profile_recovery.retry_token(root, plan_id, uid, "author", _sha256_text(task_text),
+                                            chosen, after_quota, plan["caps"]["attempts"])
     X.check_slots(root, plan_id, W.caps_of(plan)["workers"])
     target = W.check_branch_name(plan["target_branch"])
     try:
@@ -245,10 +248,10 @@ def dispatch_code(root, plan_id, unit, after_quota=False):
     else:
         W.git(root, "worktree", "add", "-b", branch, wt, ws["base"])
     store.append_event(root, "worktree_ready", plan_id=plan_id, unit_id=uid, attempt=n, branch=branch, base=ws["base"])
-    return _launch_profiled(root, plan_id, uid, n, "author", binding, role, route, ws, wt, task_text)
+    return _launch_profiled(root, plan_id, uid, n, "author", binding, role, route, ws, wt, task_text, retry_of)
 
 
-def dispatch_fixer(root, plan_id, unit, prompt):
+def dispatch_fixer(root, plan_id, unit, prompt, after_quota=False):
     approval.require_approval(root, plan_id)
     plan = approval.effective_plan(root, plan_id)
     if not isinstance(unit, dict) or not isinstance(unit.get("id"), str) or not unit["id"]:
@@ -259,6 +262,11 @@ def dispatch_fixer(root, plan_id, unit, prompt):
     except WorkerError as e:
         raise W.WorkspaceError(e.message)
     task_text = build_fixer_task(approved_unit, prompt)
+    chosen = dict(profile=binding["profile"], supervisor_commit=binding["supervisor_commit"],
+                  profile_digest=binding["profile_digest"], role=role, harness=route.harness,
+                  model=route.model, effort=route.effort)
+    retry_of = profile_recovery.retry_token(root, plan_id, uid, "fixer", _sha256_text(task_text),
+                                            chosen, after_quota, plan["caps"]["attempts"])
     st = approval.load_unit_state(root, plan_id, uid)
     n = st["counters"]["attempts"]
     if not X._int(n):
@@ -274,7 +282,7 @@ def dispatch_fixer(root, plan_id, unit, prompt):
     if busy:
         raise W.WorkspaceError("invocation %s of %s is %s" % (busy[0]["seq"], uid, busy[0]["status"]["state"]))
     X.check_slots(root, plan_id, W.caps_of(plan)["workers"])
-    return _launch_profiled(root, plan_id, uid, n, "fixer", binding, role, route, ws, wt, task_text)
+    return _launch_profiled(root, plan_id, uid, n, "fixer", binding, role, route, ws, wt, task_text, retry_of)
 
 
 def _extract_diff_lines(text):
@@ -658,7 +666,7 @@ def main(argv):
                 "model": state["requested"]["model"], "effort": state["requested"]["effort"],
                 "same_route_only": True, "fallback_allowed": False,
                 "state": "completed" if ok_flag else "failed",
-                "retry_same_route": (not ok_flag) and (cat_val in _RETRYABLE_CATEGORIES),
+                "retry_same_route": (not ok_flag) and (cat_val in profile_recovery.RETRYABLE),
                 "category": cat_val, "outcome": out_val, "reason": err_val,
                 "session_id": state["session_id"], "elapsed_seconds": state["elapsed_seconds"],
                 "time": finished,

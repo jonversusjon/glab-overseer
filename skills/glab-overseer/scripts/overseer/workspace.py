@@ -275,11 +275,13 @@ def fixer_text(unit, prompt):
                         "- Stay within the scope above; never push, never change remotes, never rewrite or delete commits.", ""])
 
 
-def dispatch_fixer(root, plan_id, unit, prompt):
+def dispatch_fixer(root, plan_id, unit, prompt, after_quota=False):
     """Launch a fixer in the unit's current attempt worktree with the host family's code model."""
     if profile.active_profile() == "zf1-annot":
         from . import profile_worker
-        return profile_worker.dispatch_fixer(root, plan_id, unit, prompt)
+        return profile_worker.dispatch_fixer(root, plan_id, unit, prompt, after_quota=after_quota)
+    if after_quota:
+        raise WorkspaceError("explicit fixer recovery requires a routing profile")
     approval.require_approval(root, plan_id)
     plan = approval.effective_plan(root, plan_id)
     uid = unit["id"]

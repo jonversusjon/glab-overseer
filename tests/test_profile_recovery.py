@@ -88,6 +88,14 @@ class WorkerRecoveryTests(unittest.TestCase):
         self.answer.write_text(json.dumps({"verdict": "PASS", "findings": []}))
         self.f.cli("review", "feature")
         self.f.cli("dispositions", "feature", "--state")
+        calls = len(self.f.events())
+        intent_file = retry / "intent.json"
+        intent = json.loads(intent_file.read_text())
+        del intent["retry_of"]
+        intent_file.write_text(json.dumps(intent))
+        self.f.cli("dispositions", "feature", "--state", ok=False)
+        self.f.cli("review", "feature", ok=False)
+        self.assertEqual(len(self.f.events()), calls)
 
     def assert_routes(self, count):
         calls = model_calls(self.f)

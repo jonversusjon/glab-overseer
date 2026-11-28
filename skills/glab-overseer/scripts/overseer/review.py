@@ -762,6 +762,7 @@ def run_dispositions(args):
 def configure_fix(p):
     _plan_arg(p)
     p.add_argument("--prompt-file", required=True, metavar="F")
+    p.add_argument("--after-quota", action="store_true", help="explicitly retry the checkpointed fixer on its original route and task")
 
 
 def run_fix(args):
@@ -778,7 +779,7 @@ def run_fix(args):
         pid, unit = _unit(root, args)
         if unit["kind"] != "code":
             raise ReviewError("unit %s is not a code unit" % unit["id"])
-        rec = W.dispatch_fixer(root, pid, unit, text)
+        rec = W.dispatch_fixer(root, pid, unit, text, after_quota=args.after_quota)
     print(json.dumps({"plan": pid, "unit": unit["id"], "attempt": rec["attempt"], "invocation": rec["seq"]}, sort_keys=True))
     return 0
 

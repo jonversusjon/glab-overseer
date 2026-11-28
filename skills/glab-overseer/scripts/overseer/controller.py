@@ -428,6 +428,15 @@ def _unit_action(root, plan, u, st, free, after_quota=False):
     active = X.active_invocations(root, pid, uid, False)
     if active:
         return "wait", "%s %s" % (active[0]["seq"], active[0]["status"]["state"])
+    if plan.get("routing_profile") == "zf1-annot" and u["kind"] == "code":
+        from . import profile_recovery
+        try:
+            failure = profile_recovery.latest_checkpoint(root, pid, uid)
+        except profile_recovery.RecoveryError as e:
+            return "stop", str(e)
+        if failure:
+            inv, _, cp = failure
+            return "stop", "%s checkpointed (%s); explicitly recover this worker" % (inv["seq"], cp["category"])
     adir = paths.attempt_dir(root, pid, uid, n) if X._int(n) else None
     invs = [X.invocation_status(i["path"], False)["state"] for i in X.iter_invocations(root, pid, uid) if i["attempt"] == n]
     if not X._int(n) or all(s in ("NOT_LAUNCHED", "LAUNCH_FAILED") for s in invs):
