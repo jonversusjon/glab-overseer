@@ -203,7 +203,7 @@ def _launch_profiled(root, plan_id, uid, n, kind, binding, role, route, ws, wt, 
             "task_sha256": task_hash,
         }
         store.write_json_atomic(req_path, req)
-        return [py_exe, "-I", entry, "--request", os.path.realpath(req_path)], None
+        return [py_exe, "-ISB", entry, "--request", os.path.realpath(req_path)], None
 
     return X.launch_invocation(root, plan_id, uid, n, kind, None, wt, backend="local",
                                extra_intent=extra_intent, prepare=prepare)

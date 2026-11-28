@@ -14,6 +14,7 @@ import re
 import shutil
 import stat
 
+from . import profile_report
 from . import approval, controller, execution as X, judge as J, paths, plan as P, review as R, store, workspace as W
 
 SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -168,7 +169,8 @@ def _reviews(adir, uid, gaps):
         rv = gaps.obj(os.path.join(rdir, "review.json"), uid, "review " + name)
         disp = gaps.obj(os.path.join(rdir, "dispositions.json"), uid, "dispositions " + name)
         counts = {}
-        for d in ((disp or {}).get("dispositions") or {}).values():
+        rulings = (disp or {}).get("dispositions")
+        for d in (rulings.values() if isinstance(rulings, dict) else ()):
             if isinstance(d, dict) and d.get("ruling") in R.RULINGS:
                 counts[d["ruling"]] = counts.get(d["ruling"], 0) + 1
         rounds.append({
@@ -179,6 +181,11 @@ def _reviews(adir, uid, gaps):
             "same_family_fallback": rd.get("same_family_fallback") is True,
             "findings": len(rv["findings"]) if isinstance(rv, dict) and isinstance(rv.get("findings"), list) else None,
             "dispositions": counts})
+        if rd.get("profile") == "zf1-annot":
+            routes = [profile_report.project(call) for call in calls]
+            rounds[-1]["routing"] = [row for row in routes if row is not None]
+            rounds[-1]["reviewer_family"] = "agy"
+            rounds[-1]["reviewer_model"] = (routes[-1]["requested"]["model"] if routes and routes[-1] else None)
     return rounds
 
 
@@ -187,9 +194,18 @@ def _attempt(root, pid, u, n, repo, gaps, need_judgment=False):
     adir = paths.attempt_dir(root, pid, uid, n)
     invs = [i for i in X.iter_invocations(root, pid, uid) if i["attempt"] == n]
     kinds, backends, models = {}, [], []
+    worker_routes = []
     for i in invs:
         kinds[i["kind"]] = kinds.get(i["kind"], 0) + 1
         b, fam, model = _author(i["path"], gaps, uid)
+        if i["kind"] in ("author", "fixer") and u.get("author_role"):
+            state = gaps.obj(os.path.join(i["path"], "profile_state.json"), uid, "worker route", True)
+            route = profile_report.project(state)
+            if route:
+                fam, model = route["requested"]["harness"], route["requested"]["model"]
+                worker_routes.append(dict(route, invocation=i["seq"]))
+            else:
+                gaps.add(uid, "worker routing evidence unavailable")
         if b and b not in backends:
             backends.append(b)
         if i["kind"] in ("author", "fixer") and {"family": fam, "model": model} not in models:
@@ -201,6 +217,7 @@ def _attempt(root, pid, u, n, repo, gaps, need_judgment=False):
     dec = gaps.obj(os.path.join(adir, "reviews", "orchestrator_decision.json"), uid, "orchestrator decision")
     return {
         "attempt": n, "backends": backends, "invocations": kinds, "workers": models,
+        **({"routing": worker_routes} if worker_routes else {}),
         "base": _sha((ws or {}).get("base")),
         "integration_base": _sha(integ.get("integration_base")),
         "judgment": {"status": _word(j.get("status")), "candidate": _sha(j.get("candidate")),
@@ -528,12 +545,16 @@ def render(rep):
                     ", ".join("%s %s" % (w["family"] or "?", w["model"] or "?") for w in a["workers"]) or "-",
                     _short(a["base"]), _short(j.get("candidate")), _cell(j.get("status")),
                     " (orchestrator-resolved)" if j.get("orchestrator_resolved") else "", _cell(j.get("test_rc"))))
+                for row in a.get("routing", []):
+                    out.append(profile_report.render(row))
                 for o in a["outputs"]:
                     out.append("  - output `%s` ok=%s size=%s sha256=%s%s" % (
                         o["path"], str(o["ok"]).lower(), _cell(o["size"]), _cell(o["sha256"]),
                         " CHANGED SINCE JUDGMENT (now size=%s sha256=%s)" % (_cell(o.get("current_size")), _cell(o.get("current_sha256")))
                         if o.get("changed_since_judgment") else ""))
                 for r in a["reviews"]:
+                    for row in r.get("routing", []):
+                        out.append(profile_report.render(row))
                     out.append("  - review r%s by %s %s: %s%s, %s findings, dispositions %s" % (
                         _cell(r["round"]), _cell(r["reviewer_family"]), _cell(r["reviewer_model"]), _cell(r["verdict"]),
                         " (same-family fallback)" if r["same_family_fallback"] else "", _cell(r["findings"]),

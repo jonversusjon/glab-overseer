@@ -9,7 +9,7 @@ import argparse
 import json
 import sys
 
-from . import approval, controller, execution, judge, models, paths, plan as P, profile, report, review, slurm, store, survey
+from . import approval, controller, execution, judge, models, paths, plan as P, profile, report, reserve, review, slurm, store, survey
 
 from . import github as _github  # noqa: E402
 
@@ -154,6 +154,7 @@ register("nonvacuous", "check that the tests fail without the non-test changes",
          review.configure_nonvacuous, review.run_nonvacuous)
 register("merge", "integrate the target, push, squash-merge the pull request and close the unit",
          controller.configure_merge, controller.run_merge)
+register("adjudicate", "request explicit advisory reserve judgment on a named dispute", reserve.configure, reserve.run)
 register("next", "print the eligible actions derived from disk (no network)", controller.configure_next, controller.run_next)
 register("report", "write the evidence report (report.md and report.json)", report.configure, report.run)
 _github.register_commands(register)
