@@ -1,7 +1,7 @@
 """Project only recognized routing evidence into a public report."""
 
 import math
-from . import profile, profile_transport as transport, routes
+from . import profile, profile_transport as transport, reserve, routes
 
 # Failure text and CLI output stay in private state. Unknown labels use a constant.
 FAILURES = frozenset((
@@ -13,7 +13,7 @@ FAILURES = frozenset((
     "missing_evidence", "wrong_verdict", "model_service_error", "allowance_unknown",
     "account_auth_unverified", "route_unavailable", "invalid_evidence", "unexpected_tools",
     "unverified_session", "unverified_route", "supervisor_timeout", "worker_error", "review_error", "orphaned", "approval_error", "binding_mismatch",
-))
+)) | reserve.RESERVE_FAILURES
 
 
 def project(record, reserve=False):

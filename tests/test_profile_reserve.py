@@ -7,6 +7,8 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+import helpers
+from overseer import reserve
 from profile_cli_fixture import Fixture
 
 
@@ -95,6 +97,28 @@ class ReserveTests(unittest.TestCase):
         self.assertEqual(self.f.cli("next", "--json").stdout, before)
         self.assertEqual(len(self.calls.read_text().splitlines()), 4)
         self.assertEqual(self.f.events(), [])
+
+    def test_public_report_preserves_each_known_reserve_failure(self):
+        self.f.mode("two_messages")
+        res = json.loads(self.f.cli(*self.args, ok=False).stdout)
+        self.assertEqual(res["category"], "missing_advice")
+        original = Path(res["checkpoint_file"])
+        checkpoint = json.loads(original.read_text())
+        for index, category in enumerate(sorted(reserve.RESERVE_FAILURES), start=1):
+            other = original.parent.parent / ("%032x" % index)
+            other.mkdir()
+            (other / "checkpoint.json").write_text(
+                json.dumps(dict(checkpoint, category=category))
+            )
+        out = self.f.root.parent / "public-failures"
+        self.f.cli("report", "--public", "--out", str(out))
+        report = json.loads((out / "report.json").read_text())
+        rows = report["plans"][0]["units"][0]["advisories"]
+        self.assertEqual({r["category"] for r in rows}, set(reserve.RESERVE_FAILURES))
+        for r in rows:
+            self.assertIsNone(r["observed_planner"])
+        for category in reserve.RESERVE_FAILURES:
+            self.assertIn("category " + category, (out / "report.md").read_text())
 
     def test_missing_or_empty_allowance_prevents_generation(self):
         rec = json.loads(self.allowance.read_text())

@@ -16,6 +16,11 @@ DISABLED = ("apps", "plugins", "hooks", "shell_tool", "unified_exec", "multi_age
             "multi_agent_v2", "computer_use", "image_generation", "in_app_browser")
 
 
+RESERVE_FAILURES = frozenset(("supervisor_timeout", "cli_error", "allocation_required", "watchdog_error",
+    "missing_binary", "unsupported_version", "account_auth_unverified", "route_unavailable",
+    "allowance_unknown", "quota_exhausted",
+    "unexpected_events", "unverified_session", "unexpected_tools", "missing_advice", "unverified_route"))
+
 def configure(parser):
     parser.add_argument("unit")
     parser.add_argument("--plan")
@@ -202,11 +207,7 @@ def run(args):
             store.write_json_atomic(str(dest / "advice.json"), {"session_id": sid, "advice": advice})
         except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError, OverflowError) as exc:
             category = str(exc)
-            codes = ("supervisor_timeout", "cli_error", "allocation_required", "watchdog_error",
-                     "missing_binary", "unsupported_version", "account_auth_unverified", "route_unavailable",
-                     "allowance_unknown", "quota_exhausted",
-                     "unexpected_events", "unverified_session", "unexpected_tools", "missing_advice", "unverified_route")
-            record.update(state="failed", category=category if category in codes else "invalid_evidence")
+            record.update(state="failed", category=category if category in RESERVE_FAILURES else "invalid_evidence")
         else:
             record.update(state="complete", observed=route._asdict())
         record["elapsed_seconds"] = round(time.monotonic() - started, 3)
