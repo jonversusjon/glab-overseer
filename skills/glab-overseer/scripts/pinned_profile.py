@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import os
+import shutil
 from pathlib import Path
 import stat
 import subprocess
@@ -58,20 +59,52 @@ def verified(root, sha, digest):
     return entry
 
 
+def binary_digest(file):
+    h = hashlib.sha256()
+    with file.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def pin_executables(executables):
+    pins = {}
+    for role, name in executables.items():
+        path = Path(name)
+        if not path.is_absolute() or path.name != role or not path.is_file() or not os.access(path, os.X_OK):
+            raise ValueError("invalid executable for " + role)
+        pins[role] = (str(path), str(path.resolve()), binary_digest(path))
+    return pins
+
+
+def select_executables(pins):
+    directories = list(dict.fromkeys(str(Path(row[0]).parent) for row in pins.values()))
+    search = os.pathsep.join(directories + ["/usr/bin", "/bin", os.environ.get("PATH", "")])
+    for role, (path, target, digest) in pins.items():
+        if (shutil.which(role, path=search) != path or str(Path(path).resolve()) != target
+                or binary_digest(Path(path)) != digest):
+            raise ValueError("pinned harness executable changed: " + role)
+    os.environ["PATH"] = search
+
+
 def install():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkout", type=Path, required=True)
     p.add_argument("--commit", required=True)
     p.add_argument("--profile-digest", required=True)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--agy-executable", required=True)
+    p.add_argument("--codex-executable", required=True)
     args = p.parse_args()
+    pins = pin_executables({"agy": args.agy_executable, "codex": args.codex_executable})
+    select_executables(pins)
     root = args.checkout.resolve()
     verified(root, args.commit, args.profile_digest)
     source = (root / SCRIPTS / "pinned_profile.py").read_text()
     marker = "\nPIN = None\n"
     if source.count(marker) != 1:
         raise ValueError("invalid launcher template")
-    source = source.replace(marker, "\nPIN = " + repr((str(root), args.commit, args.profile_digest)) + "\n")
+    source = source.replace(marker, "\nPIN = " + repr((str(root), args.commit, args.profile_digest, pins)) + "\n")
     output = args.output.absolute()
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=output.parent, delete=False) as f:
@@ -84,10 +117,11 @@ def main():
     if PIN is None:
         install()
         return
-    root, sha, digest = PIN
+    root, sha, digest, pins = PIN
+    select_executables(pins)
     entry = verified(Path(root), sha, digest)
     args = sys.argv[1:]
-    if any(arg.startswith("--") and "--routing-profile".startswith(arg.split("=")[0]) for arg in args):
+    if any(arg != "--" and arg.startswith("--") and "--routing-profile".startswith(arg.split("=")[0]) for arg in args):
         raise ValueError("this launcher fixes the routing profile")
     for name in list(os.environ):
         if name.startswith("GIT_"):

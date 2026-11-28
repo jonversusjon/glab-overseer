@@ -81,6 +81,17 @@ class ReserveTests(unittest.TestCase):
             result["observed"],
             {"harness": "codex", "model": "gpt-6.2-sol", "effort": "high"},
         )
+        self.assertEqual(
+            json.loads(Path(result["advice_file"]).read_text())["advice"],
+            "Synthetic advice.",
+        )
+        self.assertTrue(Path(result["checkpoint_file"]).is_file())
+        out = self.f.root.parent / "public"
+        self.f.cli("report", "--public", "--out", str(out))
+        report = (out / "report.md").read_text()
+        self.assertIn("gpt-6.2-sol", report)
+        self.assertNotIn("Synthetic advice.", report)
+        self.assertNotIn("adjudications/", report)
         self.assertEqual(self.f.cli("next", "--json").stdout, before)
         self.assertEqual(len(self.calls.read_text().splitlines()), 4)
         self.assertEqual(self.f.events(), [])
@@ -101,6 +112,37 @@ class ReserveTests(unittest.TestCase):
             self.assertEqual(len(self.calls.read_text().splitlines()), 3)
             self.assertEqual(self.f.events(), [])
 
+    def test_stale_malformed_and_secondary_allowance_block_generation(self):
+        raw = self.allowance.read_text()
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for case in ("old", "future", "expired", "secondary", "depleted", "bad_row"):
+            with self.subTest(case=case):
+                rec = json.loads(raw)
+                limits = rec["payload"]["rate_limits"]
+                if case in ("old", "future"):
+                    offset = -600 if case == "old" else 600
+                    rec["timestamp"] = (
+                        now + datetime.timedelta(seconds=offset)
+                    ).isoformat()
+                elif case == "expired":
+                    limits["primary"]["resets_at"] = int(time.time()) - 1
+                elif case in ("depleted", "secondary"):
+                    limits["secondary"] = dict(
+                        limits["primary"],
+                        used_percent=100 if case == "depleted" else None,
+                    )
+                else:
+                    rec = []
+                self.allowance.write_text(json.dumps(rec))
+                self.calls.write_text("")
+                resp = json.loads(self.f.cli(*self.args, ok=False).stdout)
+                self.assertEqual(
+                    resp["category"],
+                    "quota_exhausted" if case == "depleted" else "allowance_unknown",
+                )
+                self.assertEqual(len(self.calls.read_text().splitlines()), 3)
+                self.assertEqual(self.f.events(), [])
+
     def test_failed_preflight_and_generation_checkpoint_without_substitution(self):
         for mode, count, category in (
             ("auth", 2, "account_auth_unverified"),
@@ -108,6 +150,8 @@ class ReserveTests(unittest.TestCase):
             ("drift", 4, "unverified_route"),
             ("missing", 4, "unverified_session"),
             ("tool", 4, "unexpected_tools"),
+            ("bad_catalog", 3, "route_unavailable"),
+            ("two_messages", 4, "missing_advice"),
         ):
             with self.subTest(mode=mode):
                 self.f.mode(mode)

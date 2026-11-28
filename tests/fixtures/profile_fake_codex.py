@@ -21,6 +21,9 @@ if args == ["--version"]:
 elif args == ["login", "status"]:
     print("Logged in using API key" if mode == "auth" else "Logged in using ChatGPT")
 elif args == ["debug", "models", "--bundled"]:
+    if mode == "bad_catalog":
+        print('["gpt-6.2-sol"]')
+        sys.exit(0)
     print(
         json.dumps(
             [
@@ -52,6 +55,13 @@ else:
     emit(
         {"type": "item.completed", "item": {"type": kind, "text": "Synthetic advice."}}
     )
+    if mode == "two_messages":
+        emit(
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": "Second message."},
+            }
+        )
     emit({"type": "turn.completed"})
     now = datetime.datetime.now(datetime.timezone.utc)
     dest = Path(os.environ["CODEX_HOME"]) / "sessions" / now.strftime("%Y/%m/%d")

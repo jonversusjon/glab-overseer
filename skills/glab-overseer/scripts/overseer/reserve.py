@@ -50,7 +50,9 @@ def _current_allowance(account_home):
                 event = json.loads(line)
             except ValueError:
                 continue
-            payload = event.get("payload") or {}
+            if not isinstance(event, dict) or not isinstance(event.get("payload"), dict):
+                raise ValueError("allowance_unknown")
+            payload = event["payload"]
             limits = payload.get("rate_limits")
             if (event.get("type") == "event_msg" and payload.get("type") == "token_count"
                     and isinstance(limits, dict) and limits.get("limit_id") == "codex"):
@@ -82,6 +84,8 @@ def _current_allowance(account_home):
 def _decision(output, account_home, scratch, route, started):
     """Accept one fresh thread, one model turn and a single final advisory message."""
     events = [json.loads(line) for line in output.splitlines() if line.strip()]
+    if not all(isinstance(e, dict) for e in events):
+        raise ValueError("unexpected_events")
     kinds = [e["type"] for e in events]
     if (kinds[:2] != ["thread.started", "turn.started"] or kinds[-1:] != ["turn.completed"]
             or any(k not in ("item.started", "item.completed") for k in kinds[2:-1])):
@@ -101,6 +105,8 @@ def _decision(output, account_home, scratch, route, started):
     if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
         raise ValueError("unverified_session")
     rows = [json.loads(line) for line in files[0].read_text().splitlines()]
+    if not all(isinstance(r, dict) and isinstance(r.get("payload"), dict) for r in rows):
+        raise ValueError("unverified_session")
     meta = [r["payload"] for r in rows if r.get("type") == "session_meta"]
     turns = [r for r in rows if r.get("type") == "turn_context"]
     if (len(meta) != 1 or meta[0].get("id") != sid or meta[0].get("cwd") != scratch
@@ -145,6 +151,8 @@ def _invoke(route, root, prompt, timeout, record):
         out, _ = _run(cli + ["debug", "models", "--bundled"], child, scratch, remaining())
         catalog = json.loads(out)
         models = catalog["models"] if isinstance(catalog, dict) else catalog
+        if not isinstance(models, list) or not all(isinstance(m, dict) for m in models):
+            raise ValueError("route_unavailable")
         matches = [m for m in models if m.get("slug") == route.model and m.get("visibility") == "list"]
         if len(matches) != 1 or not any(e.get("effort") == route.effort for e in matches[0]["supported_reasoning_levels"]):
             raise ValueError("route_unavailable")
@@ -192,7 +200,7 @@ def run(args):
         try:
             sid, advice = _invoke(route, root, prompt, args.timeout, record)
             store.write_json_atomic(str(dest / "advice.json"), {"session_id": sid, "advice": advice})
-        except (ValueError, OSError, TypeError, KeyError, IndexError) as exc:
+        except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError, OverflowError) as exc:
             category = str(exc)
             codes = ("supervisor_timeout", "cli_error", "allocation_required", "watchdog_error",
                      "missing_binary", "unsupported_version", "account_auth_unverified", "route_unavailable",
@@ -203,5 +211,8 @@ def run(args):
             record.update(state="complete", observed=route._asdict())
         record["elapsed_seconds"] = round(time.monotonic() - started, 3)
         store.write_json_atomic(path, record)
-    print(json.dumps(record, sort_keys=True))
+    result = dict(record, checkpoint_file=path)
+    if record["state"] == "complete":
+        result["advice_file"] = str(dest / "advice.json")
+    print(json.dumps(result, sort_keys=True))
     return int(record["state"] != "complete")

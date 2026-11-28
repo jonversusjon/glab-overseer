@@ -185,7 +185,7 @@ def _reviews(adir, uid, gaps):
             routes = [profile_report.project(call) for call in calls]
             rounds[-1]["routing"] = [row for row in routes if row is not None]
             rounds[-1]["reviewer_family"] = "agy"
-            rounds[-1]["reviewer_model"] = (routes[-1]["requested"]["model"] if routes and routes[-1] else None)
+            rounds[-1]["reviewer_model"] = (routes[-1]["observed_response"] if routes and routes[-1] else None)
     return rounds
 
 
@@ -202,7 +202,7 @@ def _attempt(root, pid, u, n, repo, gaps, need_judgment=False):
             state = gaps.obj(os.path.join(i["path"], "profile_state.json"), uid, "worker route", True)
             route = profile_report.project(state)
             if route:
-                fam, model = route["requested"]["harness"], route["requested"]["model"]
+                fam, model = route["requested"]["harness"], route["observed_response"]
                 worker_routes.append(dict(route, invocation=i["seq"]))
             else:
                 gaps.add(uid, "worker routing evidence unavailable")
@@ -267,6 +267,20 @@ def _unit(root, pid, u, st, repo, gaps, effective):
     mg = gaps.obj(os.path.join(udir, "merge.json"), uid, "merge record")
     issues = gaps.obj(os.path.join(paths.plan_dir(root, pid), "issues.json"), uid, "issues record") or {}
     issue = (issues.get("filed") or {}).get(uid) if isinstance(issues.get("filed"), dict) else None
+    advisories = []
+    base = os.path.join(udir, "adjudications")
+    if os.path.isdir(base) and not os.path.islink(base):
+        for name in sorted(os.listdir(base)):
+            if not re.fullmatch(r"[0-9a-f]{32}", name):
+                continue
+            directory = os.path.join(base, name)
+            path = os.path.join(directory, "checkpoint.json")
+            if os.path.islink(directory) or os.path.islink(path):
+                continue
+            rec = gaps.obj(path, uid, "adjudication checkpoint", True)
+            row = profile_report.project(rec, reserve=True)
+            if row is not None:
+                advisories.append(row)
     attempts = []
     if X._int(n):
         for k in range(1, n + 1):
@@ -283,6 +297,7 @@ def _unit(root, pid, u, st, repo, gaps, effective):
     return {
         "id": uid, "title": u.get("title") if isinstance(u.get("title"), str) else None, "kind": _word(u.get("kind")),
         "state": state, "attempts_used": _int(n),
+        **({"advisories": advisories} if advisories else {}),
         "facets": {"authorization": _word(st["authorization"].get("state")), "execution": _word(st["execution"].get("state")),
                    "closure": _closure(u, st, state), "tracker": _word(st["tracker"].get("state"))},
         "attempts": attempts,
@@ -538,6 +553,8 @@ def render(rep):
                 m = u["merge"]
                 out.append("- merge %s: candidate %s, PR head %s, integration base %s, merge commit %s" % (
                     _cell(m["state"]), _short(m["candidate"]), _short(m["pr_head"]), _short(m["integration_base"]), _short(m["merge_commit"])))
+            for row in u.get("advisories", []):
+                out.append(profile_report.render(row))
             for a in u["attempts"]:
                 j = a["judgment"] or {}
                 out.append("- attempt a%d: backend %s, workers %s, base %s, candidate %s, judgment %s%s, test rc %s" % (

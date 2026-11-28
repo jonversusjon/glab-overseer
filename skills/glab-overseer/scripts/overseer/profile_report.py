@@ -10,18 +10,21 @@ FAILURES = frozenset((
     "transient_error", "preflight_error", "model_mismatch", "policy_violation",
     "unverified_identity", "bad_session", "missing_binary", "unsupported_version",
     "malformed_output", "malformed_patch", "empty_response", "scope_violation",
-    "worker_error", "review_error", "orphaned", "approval_error", "binding_mismatch",
+    "missing_evidence", "wrong_verdict", "model_service_error", "allowance_unknown",
+    "account_auth_unverified", "route_unavailable", "invalid_evidence", "unexpected_tools",
+    "unverified_session", "unverified_route", "supervisor_timeout", "worker_error", "review_error", "orphaned", "approval_error", "binding_mismatch",
 ))
 
 
-def project(record):
+def project(record, reserve=False):
     if not isinstance(record, dict):
         return None
     requested = record.get("requested")
     if not isinstance(requested, dict):
         return None
-    role = requested.get("role")
-    if role not in profile.AUTHOR_ROLES + profile.REVIEW_ROLES:
+    role = record.get("role") if reserve else requested.get("role")
+    allowed = ("reserve",) if reserve else profile.AUTHOR_ROLES + profile.REVIEW_ROLES
+    if role not in allowed:
         return None
     route = routes.resolve(role)
     expected = route._asdict()
@@ -36,13 +39,14 @@ def project(record):
         response = None
     elapsed = record.get("elapsed_seconds")
     category = record.get("category")
+    reserve_observed = reserve and record.get("state") == "complete" and observed == dict(expected)
     return {
         "role": role, "requested": dict(expected),
         "selected": dict(expected) if isinstance(selected, dict) and all(
             selected.get(k) == v for k, v in expected.items()) else None,
-        "observed_planner": route.model if observed.get("planner_model") == route.model else None,
+        "observed_planner": route.model if observed.get("planner_model") == route.model or reserve_observed else None,
         "observed_response": response,
-        "observed_effort": route.effort if transport.matches_display_name(
+        "observed_effort": route.effort if reserve_observed or transport.matches_display_name(
             observed.get("display_name"), route.effort, model_slug=route.model) else None,
         "elapsed_seconds": round(elapsed, 3) if type(elapsed) in (float, int)
             and 0 <= elapsed <= 2_000_000 and math.isfinite(elapsed) else None,

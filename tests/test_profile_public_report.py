@@ -44,3 +44,22 @@ class PublicRouteTests(unittest.TestCase):
                     "high",
                 ):
                     assert needle in doc, (name, "missing", needle)
+            rd_path = f.state / "attempts/a1/reviews/r1/round.json"
+            rd = json.loads(rd_path.read_text())
+            rd["calls"][-1]["observed"] = {"response_model": "private-model-canary"}
+            rd["calls"][-1]["selected"] = None
+            rd["calls"][-1]["category"] = "model_service_error"
+            rd_path.write_text(json.dumps(rd))
+            rec["category"] = "private-worker-canary"
+            path.write_text(json.dumps(rec))
+            f.cli("report", "--public", "--out", str(out))
+            public = json.loads((out / "report.json").read_text())
+            attempt = public["plans"][0]["units"][0]["attempts"][0]
+            reviewer = attempt["reviews"][0]
+            self.assertIsNone(reviewer["reviewer_model"])
+            self.assertIsNone(reviewer["routing"][0]["observed_response"])
+            self.assertEqual(reviewer["routing"][0]["category"], "model_service_error")
+            self.assertEqual(attempt["routing"][0]["category"], "other_failure")
+            for name in ("report.md", "report.json"):
+                self.assertNotIn("private-model-canary", (out / name).read_text())
+                self.assertNotIn("private-worker-canary", (out / name).read_text())
