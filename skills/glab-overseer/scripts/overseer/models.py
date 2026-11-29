@@ -161,6 +161,23 @@ def roles_for(record, family):
     return None if c.get("available") is False else c
 
 
+def claude_via_agy(record):
+    """True when the Claude reviewer on this google-host record is served through agy."""
+    if not record or record.get("host") != "google":
+        return False
+    roles = roles_for(record, "claude")
+    return bool(roles and roles.get("review_harness") == "agy")
+
+
+def claude_cli_model(roles):
+    """Model to give the `claude` binary for the review role. The `claude` CLI does not know
+    agy-only IDs, so with an agy-served reviewer this is `review_cli`, never `review`."""
+    if roles.get("review_harness") == "agy":
+        cli = roles.get("review_cli")
+        return cli if isinstance(cli, str) and cli else CLAUDE_ROLES["review"]
+    return roles["review"]
+
+
 LIST_ATTEMPTS = 2  # measured 2026-11-01: agy 1.4.12 intermittently prints
 # "Error: timed out waiting for available models" and lists fine seconds later.
 

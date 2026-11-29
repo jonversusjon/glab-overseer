@@ -1,0 +1,66 @@
+{
+ "host-claude": {
+  "auth_probe": {
+   "claude": {
+    "api_key_source": "none",
+    "classification": null,
+    "status": "ok"
+   },
+   "google": {
+    "classification": null,
+    "status": "ok"
+   }
+  },
+  "models": {
+   "rc": 0,
+   "stdout": "host: claude (resolved 2026-11-20)\nclaude: plan=opus, code=sonnet, review=haiku\ngoogle: plan=gemini-9-argon-high, code=gemini-9-argon-high, review=gemini-9-flash-high\n"
+  },
+  "rc": 0,
+  "stdout": "slurm usable: False\ntools found: claude, agy, git\nwrote <ROOT>/.overseer/survey.json\n"
+ },
+ "no-models": {
+  "auth_probe": {
+   "claude": {
+    "api_key_source": "none",
+    "classification": null,
+    "status": "ok"
+   },
+   "google": {
+    "reason": "no review model for google (run models first)",
+    "status": "skipped"
+   }
+  },
+  "rc": 0,
+  "stdout": "slurm usable: False\ntools found: claude, agy, git\nwrote <ROOT>/.overseer/survey.json\n"
+ },
+ "pre-wo001-claude": {
+  "auth_probe": {
+   "claude": {
+    "api_key_source": "none",
+    "classification": null,
+    "status": "ok"
+   },
+   "google": {
+    "classification": null,
+    "status": "ok"
+   }
+  },
+  "rc": 0,
+  "stdout": "slurm usable: False\ntools found: claude, agy, git\nwrote <ROOT>/.overseer/survey.json\n"
+ },
+ "pre-wo001-google": {
+  "auth_probe": {
+   "claude": {
+    "api_key_source": "none",
+    "classification": null,
+    "status": "ok"
+   },
+   "google": {
+    "classification": null,
+    "status": "ok"
+   }
+  },
+  "rc": 0,
+  "stdout": "slurm usable: False\ntools found: claude, agy, git\nwrote <ROOT>/.overseer/survey.json\n"
+ }
+}
