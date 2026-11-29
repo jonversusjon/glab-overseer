@@ -187,10 +187,11 @@ def _reviews(adir, uid, gaps):
             "reviewer_family": last.get("family") if last.get("family") in FAMILY.values() else _word(rd.get("reviewer_family")),
             "reviewer_model": _model(last.get("model") or rd.get("model")),
             "same_family_fallback": rd.get("same_family_fallback") is True,
-            "reviewer_harness": last.get("harness") if last.get("harness") in HARNESS_LABEL else None,
-            "cli_fallback": rd.get("cli_fallback") is True,
             "findings": len(rv["findings"]) if isinstance(rv, dict) and isinstance(rv.get("findings"), list) else None,
             "dispositions": counts})
+        if rd.get("host") == "google":  # only the google host serves a reviewer through a labelled harness
+            rounds[-1]["reviewer_harness"] = last.get("harness") if last.get("harness") in HARNESS_LABEL else None
+            rounds[-1]["cli_fallback"] = rd.get("cli_fallback") is True
         if rd.get("profile") == "zf1-annot":
             routes = [profile_report.project(call) for call in calls]
             rounds[-1]["routing"] = [row for row in routes if row is not None]
