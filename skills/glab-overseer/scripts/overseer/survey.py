@@ -64,6 +64,22 @@ def _slurm(found, env, base, timeout):
     return info
 
 
+def _run_auth(family, harness, model, base, timeout):
+    """One real call: the family's review model through the given harness."""
+    with tempfile.TemporaryDirectory(prefix="ovr-probe-") as cwd, \
+            tempfile.TemporaryDirectory(prefix="ovr-task-") as task_dir:
+        inv = adapters.prepare(family, "author", model, "Reply with the single word ok.", cwd,
+                               task_dir=task_dir, transport="file", harness=harness)
+        r = E.run_tool(inv["argv"], E.worker_env(base), timeout, cwd=cwd)
+    if r["timed_out"]:
+        return {"status": UNKNOWN}
+    res = adapters.parse_result(family, r["rc"], r["stdout"], r["stderr"], harness=harness)
+    out = {"status": "ok" if res["ok"] else "failed", "classification": res["classification"]}
+    if harness == "claude":
+        out["api_key_source"] = res["api_key_source"]
+    return out
+
+
 def _auth_probe(family, found, base, timeout, record):
     if adapters.BINARY[family] not in found:
         return {"status": "skipped"}
@@ -71,18 +87,52 @@ def _auth_probe(family, found, base, timeout, record):
         models.CLAUDE_ROLES if family == "claude" else None)
     if roles is None:
         return {"status": "skipped", "reason": "no review model for %s (run models first)" % family}
-    with tempfile.TemporaryDirectory(prefix="ovr-probe-") as cwd, \
-            tempfile.TemporaryDirectory(prefix="ovr-task-") as task_dir:
-        model = roles["review"]
-        inv = adapters.prepare(family, "author", model, "Reply with the single word ok.", cwd,
-                               task_dir=task_dir, transport="file")
-        r = E.run_tool(inv["argv"], E.worker_env(base), timeout, cwd=cwd)
-    if r["timed_out"]:
-        return {"status": UNKNOWN}
-    res = adapters.parse_result(family, r["rc"], r["stdout"], r["stderr"])
-    out = {"status": "ok" if res["ok"] else "failed", "classification": res["classification"]}
+    on_agy = models.claude_via_agy(record)
     if family == "claude":
-        out["api_key_source"] = res["api_key_source"]
+        model = models.claude_cli_model(roles)
+    else:
+        model = roles["review"]
+    out = _run_auth(family, adapters.BINARY[family], model, base, timeout)
+    if on_agy:
+        out.update(harness=adapters.BINARY[family], model=model)
+    return out
+
+
+def _auth_via_agy(found, base, timeout, record):
+    """The Claude reviewer served through agy (google host): family claude, harness agy."""
+    if "agy" not in found:
+        return {"status": "skipped", "reason": "agy not found", "harness": "agy"}
+    model = models.roles_for(record, "claude")["review"]
+    out = _run_auth("claude", "agy", model, base, timeout)
+    out.update(harness="agy", model=model)
+    return out
+
+
+def _auth_probes(found, base, timeout, record):
+    probes = {f: _auth_probe(f, found, base, timeout, record) for f in adapters.FAMILIES}
+    if models.claude_via_agy(record):
+        probes["claude_via_agy"] = _auth_via_agy(found, base, timeout, record)
+    return probes
+
+
+def _status_text(entry):
+    st = entry.get("status")
+    if st == "ok":
+        return "ok"
+    if st == UNKNOWN:
+        return "UNKNOWN"
+    if st == "failed":
+        return "failed (%s)" % entry.get("classification")
+    return "skipped (%s)" % entry.get("reason", "cli not found")
+
+
+def auth_lines(probes):
+    """The three labelled lines printed for a google-host project; nothing is printed otherwise."""
+    out = []
+    for label, key in (("claude via agy", "claude_via_agy"), ("claude via claude CLI", "claude"),
+                       ("google via agy", "google")):
+        e = probes[key]
+        out.append("auth %s (%s): %s" % (label, e.get("model") or "none", _status_text(e)))
     return out
 
 
@@ -135,7 +185,7 @@ def collect(root, base=None, probe_auth=False, timeout=QUERY_TIMEOUT):
         survey["profile"] = active
     elif probe_auth:
         rm = models.load_valid(root)
-        survey["auth_probe"] = {f: _auth_probe(f, found, base, PROBE_TIMEOUT, rm) for f in adapters.FAMILIES}
+        survey["auth_probe"] = _auth_probes(found, base, PROBE_TIMEOUT, rm)
     return survey
 
 
@@ -211,6 +261,9 @@ def run_survey(args):
     print("slurm usable: %s" % s["slurm"]["usable"])
     print("tools found: %s" % ", ".join(t for t in TOOLS if s["tools"][t]["found"]))
     print("wrote %s" % _survey_path(root))
+    if "claude_via_agy" in s.get("auth_probe", {}) and args.probe_auth:
+        for line in auth_lines(s["auth_probe"]):
+            print(line)
     return 0
 
 
@@ -249,8 +302,8 @@ def run_probe_transport(args):
                 res = {"stdin": "unavailable", "schema": "unavailable"}
             else:
                 with tempfile.TemporaryDirectory(prefix="ovr-probe-") as cwd:
-                    res = adapters.probe_transport(family, cwd, E.worker_env(base),
-                                                   roles["review"], PROBE_TIMEOUT)
+                    model = models.claude_cli_model(roles) if family == "claude" else roles["review"]
+                    res = adapters.probe_transport(family, cwd, E.worker_env(base), model, PROBE_TIMEOUT)
             transport[family] = dict(res, path=path, version=ver)
         survey["tools"] = tools
         survey["transport"] = transport
