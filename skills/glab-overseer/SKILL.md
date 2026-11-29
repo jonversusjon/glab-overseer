@@ -24,6 +24,8 @@ Run these in the project, in order, and read the output:
 3. `overseer.py probe-transport` measures stdin and `--json-schema` support of each CLI.
 4. On a cluster only: from inside an interactive allocation run `overseer.py slurm-handshake --plan PLAN_ID`. It proves a batch job sees the project root. Use shared storage for the project, not `/tmp`.
 
+Slurm or local is your choice for each run; `OVERSEER_DISABLE_SLURM=1` forces local for the commands it is set on. Authors, fixers and job units run as Slurm jobs; reviews, reproductions, tests and `nonvacuous` run in the supervisor process. Write `partition` in the plan `slurm` block (see section 7 and `references/backends.md`).
+
 Then interview the user. Ask only what inspection cannot answer: the repository (`owner/name`) and target branch, what done looks like, which paths may change, how to test, what needs a batch job. Write `plan.json` (format and a complete example: `references/plan-format.md`), then:
 
 ```
@@ -100,7 +102,22 @@ Use `--as done` only for a job whose output predicates pass and for which no fai
 
 ## 7. Caps (O12, D1)
 
-At most 3 concurrent workers per project. The cap counts background executions only: authors, fixers and job units, including queued and uncertain ones. Reviews, reproductions, tests and `nonvacuous` run one at a time and do not count. At most 2 attempts per unit and 3 review rounds per pull request. At the review cap, rule alone with `overseer.py dispositions U --orchestrator-decision TEXT`; it is recorded and labeled. Raising any cap needs the owner and a new approval.
+Workers: default 3, maximum 12 (project-wide 12). Keep local workers low on a shared allocation; Slurm executors may use up to 12. The cap counts background executions only: authors, fixers and job units, including queued and uncertain ones. Reviews, reproductions, tests and `nonvacuous` run one at a time and do not count. At most 2 attempts per unit and 3 review rounds per pull request. At the review cap, rule alone with `overseer.py dispositions U --orchestrator-decision TEXT`; it is recorded and labeled. Raising any cap needs the owner and a new approval.
+
+Partitions on the lab cluster:
+
+| Partition | Per-user limit | Wait | Kill risk | Max time |
+|---|---|---|---|---|
+| `cpu` | 2 running jobs (QOS) | priority | none | 12h default / 5 d |
+| `cpu_batch` | no 2-job cap | longer queues | none | 3 d / 14 d |
+| `cpu_preemptible` | 100 running / 512 submitted | near-zero wait (owner's report) | killed with 10 s grace | 3 d / 14 d |
+| `preemptible` (GPU-capable) | 100 / 512 | near-zero wait (owner's report) | same | 12h / 14 d |
+| `quick_preemptible` | 4 / 8 | - | same | 2 h |
+| `gpu`, `gpu_batch`, `*_high_mem` | per partition | priority | none | see the cluster reference |
+
+Limits are per user: every lane of the same user counts against them, so other overseers' jobs and interactive sessions use the same 2 `cpu` slots, and the supervisor refuses `cpu` when 2 `cpu` jobs are already running. Near-zero wait is the owner's report, not a measured guarantee. Prefer `cpu_preemptible` for short, restartable executor jobs (the default recommendation); `cpu_batch` for work that must not be killed; `cpu` only for at most 2 running jobs, and interactive sessions usually hold those slots. Always write `partition` in the plan `slurm` block (the plan default, and per unit when they differ); `plan split` cannot change a `slurm` block.
+
+Preemption: executors are submitted with `--no-requeue`. A preempted executor is recorded PREEMPTED and retried as a new attempt from a fresh worktree. Preemptions do not consume the attempts cap, up to 3 per unit; after that the owner decides.
 
 ## 8. Resuming
 
