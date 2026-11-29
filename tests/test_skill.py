@@ -16,7 +16,7 @@ COMMANDS = ("survey probe-transport models slurm-handshake plan issues next disp
             "dispositions fix nonvacuous pr merge resolve abort status report unlock").split()
 LOOP = "next dispatch wait judge review reproduce dispositions fix nonvacuous pr merge resolve report".split()
 ACTIONS = "dispatch wait judge resolve retry review dispositions fix nonvacuous pr merge tracker stop".split()
-FOREIGN_FLAGS = {"--json-schema", "--sandbox", "--pty", "--squash", "--match-head-commit", "--force", "--ff-only"}
+FOREIGN_FLAGS = {"--json-schema", "--sandbox", "--pty", "--squash", "--match-head-commit", "--force", "--ff-only", "--no-requeue"}
 NESTED = ("plan", "issues")
 
 
@@ -86,6 +86,30 @@ class SkillTests(unittest.TestCase):
         for needle in ("agy -p", "claude -p", "haiku", "same_family_fallback", "--refresh"):
             self.assertIn(needle, rev, needle)
 
+    def test_slurm_docs_state_partitions_limits_and_preemption(self):
+        skill, backends, plan = read("SKILL.md"), read("references", "backends.md"), read("references", "plan-format.md")
+        rows = ("| `cpu` | 2 running jobs (QOS) | priority | none | 12h default / 5 d |",
+                "| `cpu_batch` | no 2-job cap | longer queues | none | 3 d / 14 d |",
+                "| `cpu_preemptible` | 100 running / 512 submitted | near-zero wait (owner's report) | killed with 10 s grace | 3 d / 14 d |",
+                "| `preemptible` (GPU-capable) | 100 / 512 | near-zero wait (owner's report) | same | 12h / 14 d |",
+                "| `quick_preemptible` | 4 / 8 | - | same | 2 h |")
+        for name, text in (("SKILL.md", skill), ("backends.md", backends)):
+            for row in rows:
+                self.assertIn(row, text, name)
+            for needle in ("owner's report", "not a measured guarantee", "same 2 `cpu` slots", "refuses `cpu`",
+                           "`cpu_preemptible` for short, restartable executor jobs", "`cpu_batch` for work that must not be killed",
+                           "`partition` in the plan `slurm` block", "`plan split` cannot change a `slurm` block",
+                           "default 3, maximum 12", "Keep local workers low", "Slurm executors may use up to 12",
+                           "OVERSEER_DISABLE_SLURM=1", "authors, fixers and job units", "`nonvacuous` run in the supervisor process",
+                           "--no-requeue", "PREEMPTED", "new attempt from a fresh worktree",
+                           "do not consume the attempts cap, up to 3 per unit", "owner decides"):
+                self.assertIn(needle, text, "%s: %s" % (name, needle))
+        self.assertIn("default 3, max 12", plan)
+        self.assertIn("`plan split` cannot change a `slurm` block", plan)
+        sec = skill[skill.index("## 7. Caps"):skill.index("## 8.")]
+        self.assertIn("project-wide 12", sec)
+        self.assertNotIn("At most 3 concurrent workers", skill)
+
     def test_every_command_named_exists_in_help(self):
         top = help_text()
         names = set(re.findall(r"^    ([a-z][a-z-]*)\s", top, re.M))
@@ -128,7 +152,9 @@ class SkillTests(unittest.TestCase):
     def test_next_actions_in_skill_are_real_controller_actions(self):
         with open(os.path.join(SKILL_DIR, "scripts", "overseer", "controller.py")) as f:
             src = f.read()
-        table = re.findall(r"^\| `([a-z]+)`", read("SKILL.md"), re.M)
+        skill = read("SKILL.md")
+        sec = skill[skill.index("## 2. Operating loop"):skill.index("## 3.")]
+        table = re.findall(r"^\| `([a-z]+)` \|", sec, re.M)
         self.assertEqual(sorted(table), sorted(ACTIONS))
         for a in table:
             self.assertIn('"%s"' % a, src, a)

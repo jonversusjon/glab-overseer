@@ -10,7 +10,7 @@ A plan is one JSON object. `overseer.py plan validate PLAN` checks it and prints
 | `repo` | GitHub `owner/name` |
 | `target_branch` | branch that pull requests merge into |
 | `scope` | repository-relative globs the plan may change; no absolute paths, no `..`. Required when the plan has a code unit; a plan without one may omit it or give `[]` |
-| `caps` | optional: `workers` (max 3), `attempts` (max 2), `review_rounds` (max 3). A value above its maximum is refused |
+| `caps` | optional: `workers` (default 3, max 12), `attempts` (max 2), `review_rounds` (max 3). A value above its maximum is refused |
 | `test_globs` | optional: globs that mark test files for `nonvacuous` (default: `tests/**`, `test_*.py`, `*_test.py`) |
 | `slurm` | optional defaults for batch execution: `partition`, `account`, `qos`, `gres`, `time` (finite walltime), `cpus`, and exactly one of `mem` or `mem_per_cpu` |
 | `units` | list of units, at least one |
@@ -97,7 +97,7 @@ An output is a path string or an object `{"path", "min_bytes", "sha256", "valida
 }
 ```
 
-The `slurm` block is used only when the supervisor chooses the batch backend (see `backends.md`). On a laptop it is ignored but still validated, so a plan written on a laptop runs on the cluster unchanged. Replace the partition and account with your site's values; they are the only site-specific part, and they belong in the plan, not in the skill.
+The `slurm` block is used only when the supervisor chooses the batch backend (see `backends.md`). On a laptop it is ignored but still validated, so a plan written on a laptop runs on the cluster unchanged. Always write `partition`: the plan default, and per unit when they differ. `plan split` cannot change a `slurm` block. Prefer `cpu_preemptible` on the lab cluster for short, restartable jobs and `cpu_batch` for work that must not be killed (partition table and preemption rules: `backends.md`). Replace the partition and account with your site's values; they are the only site-specific part, and they belong in the plan, not in the skill.
 
 ## Stacked pull requests
 
