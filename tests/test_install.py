@@ -208,6 +208,68 @@ class InstallTests(InstallCase):
             leftovers = [x for x in os.listdir(root) if x.startswith(".glab-overseer.new.")]
             self.assertEqual(len(leftovers), 1, leftovers)  # only the planted one; ours is gone
 
+    def agy_home(self, *dirs):
+        home = os.path.join(self.tmp, "fakehome")
+        for d in dirs:
+            os.makedirs(os.path.join(home, ".gemini", d))
+        return home
+
+    def run_home(self, home, *extra):
+        argv = ["bash", INSTALL, "--claude-dir", self.c] + list(extra)
+        return subprocess.run(argv, capture_output=True, text=True, env=dict(self.env(), HOME=home), timeout=60)
+
+    def test_detect_antigravity_cli_skills(self):
+        home = self.agy_home("antigravity-cli/skills", "config/skills")
+        r = self.run_home(home, "--only", "agy")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(home, ".gemini", "antigravity-cli", "skills", "glab-overseer", MARKER)))
+        self.assertFalse(os.path.exists(os.path.join(home, ".gemini", "config", "skills", "glab-overseer")))
+        self.assertIn("antigravity skills root: " + os.path.join(home, ".gemini", "antigravity-cli", "skills"), r.stdout)
+        self.assertIn("found existing", r.stdout)
+
+    def test_detect_config_skills(self):
+        home = self.agy_home("config/skills")
+        r = self.run_home(home, "--only", "agy")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(home, ".gemini", "config", "skills", "glab-overseer", MARKER)))
+        self.assertIn("found existing ~/.gemini/config/skills", r.stdout)
+
+    def test_detect_antigravity_cli_without_skills_dir(self):
+        home = self.agy_home("antigravity-cli")
+        r = self.run_home(home, "--only", "agy", "--dry-run")
+        self.assertIn("antigravity skills root: " + os.path.join(home, ".gemini", "antigravity-cli", "skills"), r.stdout)
+        self.assertIn("does not yet", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(home, ".gemini", "antigravity-cli", "skills")))
+        r = self.run_home(home, "--only", "agy")
+        self.assertTrue(os.path.isfile(os.path.join(home, ".gemini", "antigravity-cli", "skills", "glab-overseer", MARKER)))
+
+    def test_detect_falls_back_to_config_skills(self):
+        home = self.agy_home()
+        os.makedirs(home, exist_ok=True)
+        r = self.run_home(home, "--only", "agy")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(home, ".gemini", "config", "skills", "glab-overseer", MARKER)))
+        self.assertIn("older default", r.stdout)
+
+    def test_agy_dir_overrides_detection(self):
+        home = self.agy_home("antigravity-cli/skills")
+        r = self.run_home(home, "--only", "agy", "--agy-dir", self.a)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(self.ta, MARKER)))
+        self.assertFalse(os.path.exists(os.path.join(home, ".gemini", "antigravity-cli", "skills", "glab-overseer")))
+        self.assertIn("given by --agy-dir", r.stdout)
+
+    def test_detected_root_refuses_unmarked_directory(self):
+        home = self.agy_home("antigravity-cli/skills")
+        t = os.path.join(home, ".gemini", "antigravity-cli", "skills", "glab-overseer")
+        os.makedirs(t)
+        with open(os.path.join(t, "mine.txt"), "w") as f:
+            f.write("mine")
+        for extra in ((), ("--uninstall",)):
+            r = self.run_home(home, "--only", "agy", *extra)
+            self.assertEqual(r.returncode, 1, extra)
+        self.assertEqual(os.listdir(t), ["mine.txt"])
+
     def test_unknown_flag_and_missing_value(self):
         self.assertEqual(self.run_install("--nope").returncode, 2)
         r = subprocess.run(["bash", INSTALL, "--claude-dir"], capture_output=True, text=True, env=self.env())

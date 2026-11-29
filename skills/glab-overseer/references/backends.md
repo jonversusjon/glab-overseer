@@ -4,7 +4,7 @@ The supervisor picks the backend per launch: `slurm` when `survey` found all of 
 
 ## Local (laptop or any non-Slurm host)
 
-Workers are detached local processes started in their own session. `wait` and `status` track them by process identity, not just pid. Nothing else to set up. `claude` and `agy` must be installed and logged in with the subscription; do not export an API key.
+Workers are detached local processes started in their own session. `wait` and `status` track them by process identity, not just pid. Nothing else to set up. `claude` and `agy` must be installed and logged in with the subscription; do not export an API key. On the Antigravity host the reviewer normally runs through `agy -p` with a Claude model, so `claude` is needed only for the one-time `haiku` retry and when agy lists no Claude model; see `review.md`.
 
 ## Slurm (the lab cluster)
 

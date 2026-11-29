@@ -4,7 +4,15 @@ A review is bound to one judged candidate head. Reviews and tests run one at a t
 
 ## Roles
 
-The family that wrote the code does not review it. Claude host: a Google flash model reviews. Antigravity host: Claude `haiku` reviews. On a confirmed quota or auth failure of the reviewer, the supervisor retries once with the host family's small model in a fresh session, and the round is labeled `same_family_fallback` in `round.json`, and the report. Other failures (timeout, transient service) do not trigger a fallback; use `review U --retry` (once per round).
+The family that wrote the code does not review it. Claude host: a Google flash model reviews. Antigravity host: a Claude model reviews, and the model and harness are recorded per round in `round.json`.
+
+Antigravity reviewer order:
+
+1. Primary: the newest Claude Opus-high listed by `agy`, run through `agy -p` (Sonnet-high when no Opus is listed). It is still the claude family.
+2. On a confirmed QUOTA or AUTH failure of that call: one retry through `claude -p` with `haiku`, in a fresh session. The round records `cli_fallback` and its reason.
+3. If that retry also fails with QUOTA or AUTH (or the primary was already on `claude -p`): one retry with the host family's small model, in a fresh session. The round is labeled `same_family_fallback` in `round.json` and the report.
+
+When `agy` lists no Claude model, `models` warns and the reviewer stays on `claude -p` with `haiku`; step 2 does not apply and a QUOTA or AUTH failure goes to step 3. On the Claude host only step 3 exists. Other failures (timeout, transient service, malformed output) trigger no fallback; use `review U --retry` (once per round). Say in the report whenever a fallback occurred. Models resolved before these defaults (an older `models.json`) keep working until `models --refresh`; the Claude host and the `zf1-annot` routing profile are unchanged.
 
 ## Commands
 

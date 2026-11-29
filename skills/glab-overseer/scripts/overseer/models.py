@@ -12,7 +12,16 @@ MAX_AGE_DAYS = 30
 LIST_TIMEOUT = 60
 _PRO = re.compile(r"^gemini-(\d+(?:\.\d+)*)-(argon|carbon|pro)-high$")
 _FLASH = re.compile(r"^gemini-(\d+(?:\.\d+)*)-(flash)-high$")
-_RANK = {"argon": 3, "carbon": 2, "pro": 1, "flash": 0}
+_RANK = {"argon": 3, "carbon": 2, "pro": 1, "flash": 0, "hydrogen": 0}
+# Gemini 4 families. Neon is recognised but never chosen by default.
+_GEMINI = re.compile(r"^gemini-(\d+(?:\.\d+)*)-(neon|carbon|hydrogen|argon)-(xhigh|high|medium|low)$")
+_CARBON = re.compile(r"^gemini-(\d+(?:\.\d+)*)-(carbon)-high$")
+_HYDROGEN = re.compile(r"^gemini-(\d+(?:\.\d+)*)-(hydrogen)-high$")
+_CLAUDE = re.compile(r"^claude-(opus|sonnet)-(\d+(?:-\d+)*)-high$")
+GOOGLE_CODE_CHOICES = ("hydrogen", "carbon", "orchestrator")
+ORCHESTRATOR_LABEL = "Orchestrator (Carbon)"
+ORCHESTRATOR_ID = "gemini-pro-orchestrator"
+REVIEW_HARNESSES = ("agy", "claude")
 
 
 class ModelError(ValueError):
@@ -48,7 +57,17 @@ def _best(ids, rx):
     return best[1] if best else None
 
 
-def resolve_google(entries):
+def parse_gemini_id(mid):
+    """(version tuple, family, effort) for a Gemini 4 style ID (neon/carbon/hydrogen/argon), else None."""
+    m = _GEMINI.match(mid)
+    return (_vkey(m.group(1)), m.group(2), m.group(3)) if m else None
+
+
+def resolve_google(entries, google_code=None):
+    """Plan/code/review for the google family.
+
+    With `google_code` None this is the legacy resolution (plan = code = newest argon/carbon/pro).
+    With a value (hydrogen|carbon|orchestrator) plan prefers the newest carbon, and code follows it."""
     ids = [i for i, _ in entries if i.startswith("gemini-")]
     top = _best(ids, _PRO)
     review = _best(ids, _FLASH)
@@ -56,7 +75,38 @@ def resolve_google(entries):
         raise ModelError("no eligible plan/code model (gemini-<v>-(argon|carbon|pro)-high) in listing")
     if review is None:
         raise ModelError("no eligible review model (gemini-<v>-flash-high) in listing")
-    return {"plan": top, "code": top, "review": review}
+    if google_code is None:
+        return {"plan": top, "code": top, "review": review}
+    if google_code not in GOOGLE_CODE_CHOICES:
+        raise ModelError("google code must be one of %s" % ", ".join(GOOGLE_CODE_CHOICES))
+    plan = _best(ids, _CARBON) or top
+    if google_code == "hydrogen":
+        code = _best(ids, _HYDROGEN) or plan
+    elif google_code == "carbon":
+        code = plan
+    else:
+        code = next((i for i, label in entries if label == ORCHESTRATOR_LABEL), None)
+        if code is None and any(i == ORCHESTRATOR_ID for i, _ in entries):
+            code = ORCHESTRATOR_ID
+        if code is None:
+            raise ModelError("no %r entry (or %s) in the agy model listing" % (ORCHESTRATOR_LABEL, ORCHESTRATOR_ID))
+    return {"plan": plan, "code": code, "review": review}
+
+
+def resolve_claude_via_agy(entries):
+    """Claude roles with the reviewer served through agy, or None when agy lists no Claude model."""
+    best = {}
+    for mid, _ in entries:
+        m = _CLAUDE.match(mid)
+        if m:
+            key = tuple(int(x) for x in m.group(2).split("-"))
+            if m.group(1) not in best or key > best[m.group(1)][0]:
+                best[m.group(1)] = (key, mid)
+    pick = best.get("opus") or best.get("sonnet")
+    if pick is None:
+        return None
+    return dict(CLAUDE_ROLES, review=pick[1],
+                review_harness="agy", review_cli=CLAUDE_ROLES["review"])
 
 
 def _roles_ok(d):
@@ -75,7 +125,16 @@ def _valid_cache(c):
     g = c["choices"].get("google")
     google_ok = isinstance(g, dict) and ((g.get("available") is True and _roles_ok(g))
                                          or (g.get("available") is False and isinstance(g.get("reason"), str)))
-    return _roles_ok(c["choices"].get("claude")) and google_ok
+    if google_ok and "google_code" in g and g["google_code"] not in GOOGLE_CODE_CHOICES:
+        return False
+    cl = c["choices"].get("claude")
+    if not _roles_ok(cl):
+        return False
+    if "review_harness" in cl and cl["review_harness"] not in REVIEW_HARNESSES:
+        return False
+    if "review_cli" in cl and not (isinstance(cl["review_cli"], str) and cl["review_cli"]):
+        return False
+    return google_ok
 
 
 def cache_age_days(cache, today=None):
@@ -115,7 +174,7 @@ def _list_once(env):
     return r["stdout"]
 
 
-def _resolve_google(base, strict):
+def _resolve_google(base, strict, google_code=None):
     """Return (roles-or-unavailable dict, raw). Errors raise only when `strict`.
 
     The raw listing is kept even when it yields no eligible role."""
@@ -124,7 +183,10 @@ def _resolve_google(base, strict):
     for _ in range(LIST_ATTEMPTS):
         try:
             raw = _list_once(env)
-            return dict(resolve_google(parse_listing(raw)), available=True), raw
+            roles = dict(resolve_google(parse_listing(raw), google_code), available=True)
+            if google_code is not None:
+                roles["google_code"] = google_code
+            return roles, raw
         except ModelError as e:
             err = e
     if strict:
@@ -132,22 +194,39 @@ def _resolve_google(base, strict):
     return {"available": False, "reason": str(err)}, raw
 
 
-def resolve(root, host, refresh=False, base=None, today=None):
-    """Return (record, warnings). Resolves both families; writes models.json only when it resolves anew."""
+def resolve(root, host, refresh=False, base=None, today=None, google_code=None):
+    """Return (record, warnings). Resolves both families; writes models.json only when it resolves anew.
+
+    On host google, `google_code` (default hydrogen) picks the code model and the Claude reviewer is
+    served through agy when it lists one. Host claude resolves exactly as it always has."""
     if host not in FAMILIES:
         raise ModelError("host must be claude or google")
+    if google_code is not None and host != "google":
+        raise ModelError("--google-code is only valid with --host google")
+    if google_code is not None and google_code not in GOOGLE_CODE_CHOICES:
+        raise ModelError("--google-code must be one of %s" % ", ".join(GOOGLE_CODE_CHOICES))
     warnings = []
     cache = read_cache(root)
     if cache is not None and not _valid_cache(cache):
         warnings.append("ignoring malformed models.json")
         cache = None
-    if cache and cache["host"] == host and not refresh:
+    changed = (google_code is not None and cache and cache["host"] == "google"
+               and cache["choices"]["google"].get("google_code") != google_code)
+    if cache and cache["host"] == host and not refresh and not changed:
         age = cache_age_days(cache, today)
         if age > MAX_AGE_DAYS:
             warnings.append("models.json is %d days old; run `models --host %s --refresh`" % (age, host))
         return cache, warnings
-    google, raw = _resolve_google(base, strict=(host == "google"))
-    choices = {"claude": dict(CLAUDE_ROLES), "google": google}
+    on_google = host == "google"
+    code_choice = (google_code or "hydrogen") if on_google else None
+    google, raw = _resolve_google(base, strict=on_google, google_code=code_choice)
+    claude = dict(CLAUDE_ROLES)
+    if on_google:
+        claude = resolve_claude_via_agy(parse_listing(raw))
+        if claude is None:
+            claude = dict(CLAUDE_ROLES)
+            warnings.append("agy lists no Claude model; the claude reviewer stays on the claude CLI")
+    choices = {"claude": claude, "google": google}
     day = (today or datetime.datetime.now(datetime.timezone.utc).date()).isoformat()
     record = {"date": day, "host": host, "raw": raw, "choices": choices}
     # Event first: the record is the cache, so a crash between the two writes must leave
@@ -163,20 +242,28 @@ def configure(p):
     p.add_argument("--refresh", action="store_true", help="re-resolve even if models.json is current")
     p.add_argument("--role", default=None,
                    help="routing role to inspect (required with --routing-profile)")
+    p.add_argument("--google-code", default=None, choices=list(GOOGLE_CODE_CHOICES),
+                   help="google code model: hydrogen (default), carbon (the plan model) or orchestrator; "
+                        "only with --host google")
 
 
 def run(args):
     root = paths.find_root(args.root)
     role = getattr(args, "role", None)
+    gcode = getattr(args, "google_code", None)
     if profile.active_profile():
+        if gcode is not None:
+            raise ModelError("--google-code is not supported with a routing profile")
         with store.ProjectLock(root, "models"):
             return profile_probes.run_models(root, role, host=args.host)
     if role is not None:
         raise ModelError("--role is only supported when a routing profile is active")
     if not args.host:
         raise ModelError("--host is required (claude or google)")
+    if gcode is not None and args.host != "google":
+        raise ModelError("--google-code is only valid with --host google")
     with store.ProjectLock(root, "models"):
-        rec, warnings = resolve(root, args.host, args.refresh)
+        rec, warnings = resolve(root, args.host, args.refresh, google_code=gcode)
     for w in warnings:
         sys.stderr.write("warning: %s\n" % w)
     print("host: %s (resolved %s)" % (rec["host"], rec["date"]))
@@ -185,5 +272,11 @@ def run(args):
         if roles is None:
             print("%s: unavailable (%s)" % (fam, rec["choices"][fam]["reason"]))
         else:
-            print("%s: %s" % (fam, ", ".join("%s=%s" % (r, roles[r]) for r in CLAUDE_ROLES)))
+            line = "%s: %s" % (fam, ", ".join("%s=%s" % (r, roles[r]) for r in CLAUDE_ROLES))
+            if rec["host"] == "google":
+                if fam == "google" and "google_code" in roles:
+                    line += " (code: %s)" % roles["google_code"]
+                elif fam == "claude" and roles.get("review_harness") == "agy":
+                    line += " (review via agy; claude CLI retry: %s)" % roles["review_cli"]
+            print(line)
     return 0

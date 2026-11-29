@@ -14,6 +14,17 @@ from . import env as E
 
 FAMILIES = ("claude", "google")
 BINARY = {"claude": "claude", "google": "agy"}
+# A harness is the CLI that runs a model; it defaults to the family's own binary. Family claude
+# with harness agy is a Claude model served through agy.
+HARNESSES = ("claude", "agy")
+HARNESS_FAMILY = {"claude": "claude", "agy": "google"}
+
+
+def _harness(family, harness):
+    h = BINARY[family] if harness is None else harness
+    if h not in HARNESSES:
+        raise ValueError("unknown harness %r" % (harness,))
+    return h
 
 QUOTA, AUTH, TRANSIENT, CONFIG, UNKNOWN = "QUOTA", "AUTH", "TRANSIENT", "CONFIG", "UNKNOWN"
 
@@ -35,10 +46,13 @@ SIGNATURES = [
 _COMPILED = [(c, n, re.compile(p, re.I), prov) for c, n, p, prov in SIGNATURES]
 
 
-def classify_failure(family, rc, stdout, stderr):
-    """Return (class, signature) where signature is {"name", "provisional"} or None."""
+def classify_failure(family, rc, stdout, stderr, harness=None):
+    """Return (class, signature) where signature is {"name", "provisional"} or None.
+
+    The signatures are shared by both harnesses; `harness` is only validated."""
     if family not in FAMILIES:
         raise ValueError("unknown family %r" % (family,))
+    _harness(family, harness)
     if rc is None:
         return UNKNOWN, {"name": "timeout", "provisional": False}
     text = "%s\n%s" % (stdout or "", stderr or "")
@@ -127,16 +141,16 @@ def parse_claude(rc, stdout, stderr):
                    usage=res["usage"] if isinstance(res.get("usage"), dict) else None, **extra)
 
 
-def parse_agy(rc, stdout, stderr):
+def parse_agy(rc, stdout, stderr, family="google"):
     try:
         data = json.loads(stdout)
     except (TypeError, ValueError):
-        return _fail("google", rc, stdout or "", stderr, "stdout is not JSON")
+        return _fail(family, rc, stdout or "", stderr, "stdout is not JSON")
     if not isinstance(data, dict):
-        return _fail("google", rc, "", stderr, "output is not one object")
+        return _fail(family, rc, "", stderr, "output is not one object")
     text = data.get("response")
     if data.get("status") != "SUCCESS" or rc != 0 or not isinstance(text, str):
-        return _fail("google", rc, "", stderr, "status is not SUCCESS",
+        return _fail(family, rc, "", stderr, "status is not SUCCESS",
                      classify_text="%s %s" % (data.get("status"), text if isinstance(text, str) else ""),
                      text=_str_or_none(text), session_id=_str_or_none(data.get("conversation_id")))
     native = isinstance(data.get("structured_output"), dict)
@@ -144,14 +158,16 @@ def parse_agy(rc, stdout, stderr):
         structured = data["structured_output"] if native else None
     else:
         structured = extract_json(text)
-    return _result(True, "google", rc, text=text, structured=structured, structured_native=native,
+    return _result(True, family, rc, text=text, structured=structured, structured_native=native,
                    session_id=_str_or_none(data.get("conversation_id")),
                    num_turns=_int_or_none(data.get("num_turns")),
                    usage=data["usage"] if isinstance(data.get("usage"), dict) else None)
 
 
-def parse_result(family, rc, stdout, stderr):
-    return (parse_claude if family == "claude" else parse_agy)(rc, stdout, stderr)
+def parse_result(family, rc, stdout, stderr, harness=None):
+    if _harness(family, harness) == "agy":
+        return parse_agy(rc, stdout, stderr, family)
+    return parse_claude(rc, stdout, stderr)
 
 
 # ---- argv and prompt transport --------------------------------------------
@@ -160,7 +176,7 @@ def schema_arg(schema):
     return json.dumps(schema, separators=(",", ":"))
 
 
-def build_argv(family, model, prompt=None, schema=None):
+def build_argv(family, model, prompt=None, schema=None, harness=None):
     """Full argv. `prompt` None means the prompt arrives on stdin (claude only).
 
     agy's `-p` consumes the next argument as the prompt, so the prompt must come
@@ -169,11 +185,12 @@ def build_argv(family, model, prompt=None, schema=None):
     """
     if not isinstance(model, str) or not model:
         raise ValueError("a model is required for %s invocations" % (family,))
-    if family == "claude":
+    h = _harness(family, harness) if family in BINARY else None
+    if family == "claude" and h == "claude":
         argv = ["claude", "-p", "--permission-mode", "auto", "--model", model, "--output-format", "json"]
         argv += ["--json-schema", schema_arg(schema)] if schema is not None else []
         return argv + ([prompt] if prompt is not None else [])
-    if family == "google":
+    if family in BINARY and h == "agy":
         if not isinstance(prompt, str) or not prompt:
             raise ValueError("agy needs the prompt as the value of -p")
         argv = ["agy", "-p", prompt, "--model", model]
@@ -182,10 +199,13 @@ def build_argv(family, model, prompt=None, schema=None):
     raise ValueError("unknown family %r" % (family,))
 
 
-def _probe_flag(survey, family, key):
-    """True only for a recorded True probe made with the CLI path and version the survey sees now."""
+def _probe_flag(survey, family, key, harness=None):
+    """True only for a recorded True probe made with the CLI path and version the survey sees now.
+
+    A non-default harness reads the probe recorded for the family that harness belongs to."""
     if not isinstance(survey, dict):
         return False
+    family = HARNESS_FAMILY[_harness(family, harness)]
     t = survey.get("transport")
     entry = t.get(family) if isinstance(t, dict) else None
     tools = survey.get("tools")
@@ -213,7 +233,7 @@ def _task_path(cwd, task_dir):
 
 
 def prepare(family, role, model, task_text, cwd, task_dir=None, survey=None, schema=None,
-            transport=None, schema_flag=None):
+            transport=None, schema_flag=None, harness=None):
     """Write `<task_dir>/task.md` (file transport) and return the invocation.
 
     Nothing is written into `cwd`. The prompt pointer names the task file's absolute path.
@@ -227,19 +247,20 @@ def prepare(family, role, model, task_text, cwd, task_dir=None, survey=None, sch
         raise ValueError("role must be author or reviewer")
     if not os.path.isdir(cwd):
         raise ValueError("working directory %r does not exist" % (cwd,))
+    h = _harness(family, harness)
     if transport is None:
-        transport = "stdin" if family == "claude" and _probe_flag(survey, family, "stdin") else "file"
-    if transport not in ("file", "stdin") or (transport == "stdin" and family != "claude"):
+        transport = "stdin" if h == "claude" and _probe_flag(survey, family, "stdin", h) else "file"
+    if transport not in ("file", "stdin") or (transport == "stdin" and h != "claude"):
         raise ValueError("transport %r is not supported for %s" % (transport, family))
     use_flag = False
     text = task_text
     if role == "reviewer" and schema is not None:
-        use_flag = _probe_flag(survey, family, "schema") if schema_flag is None else schema_flag
+        use_flag = _probe_flag(survey, family, "schema", h) if schema_flag is None else schema_flag
         if not use_flag:
             text += "\n\nReply with one JSON object matching this JSON schema:\n" + schema_arg(schema)
     prompt_file = _task_path(cwd, task_dir) if transport == "file" else None
     argv = build_argv(family, model, pointer(prompt_file) if prompt_file else None,
-                      schema if use_flag else None)
+                      schema if use_flag else None, harness=h)
     if prompt_file:
         os.makedirs(os.path.dirname(prompt_file), exist_ok=True)
         with open(prompt_file, "x", encoding="utf-8") as f:

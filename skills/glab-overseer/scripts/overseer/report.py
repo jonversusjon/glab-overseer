@@ -20,7 +20,15 @@ from . import approval, controller, execution as X, judge as J, paths, plan as P
 SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 WORD_RE = re.compile(r"^[A-Za-z0-9_]{1,40}$")
 # Only the model shapes the supervisor resolves (models.py); anything else, including a token-shaped string, is dropped.
-MODEL_RE = re.compile(r"^(?:opus|sonnet|haiku|claude-(?:opus|sonnet|haiku)-[0-9][0-9.-]{0,20}|gemini-[0-9]+(?:\.[0-9]+)*-[a-z]+-[a-z]+)$")
+_EFFORT = r"(?:xhigh|high|medium|low)"
+MODEL_RE = re.compile(
+    r"^(?:opus|sonnet|haiku"
+    r"|claude-(?:opus|sonnet|haiku)-[0-9][0-9.-]{0,20}"
+    r"|claude-(?:opus|sonnet)-[0-9]+(?:-[0-9]+){0,3}-" + _EFFORT +
+    r"|gemini-[0-9]+(?:\.[0-9]+)*-[a-z]+-[a-z]+"
+    r"|gemini-pro-orchestrator(?:-neon|-argon)?)$")
+HARNESS_LABEL = {"agy": "agy", "claude": "claude CLI"}
+GOOGLE_CODE = ("hydrogen", "carbon", "orchestrator")
 FAMILY = {"claude": "claude", "agy": "google", "google": "google"}
 BACKENDS = ("local", "slurm")
 INLINE_MAX = 16 * 1024 * 1024  # a larger file is copied by streaming into <out>/files/ instead of inlined
@@ -179,6 +187,8 @@ def _reviews(adir, uid, gaps):
             "reviewer_family": last.get("family") if last.get("family") in FAMILY.values() else _word(rd.get("reviewer_family")),
             "reviewer_model": _model(last.get("model") or rd.get("model")),
             "same_family_fallback": rd.get("same_family_fallback") is True,
+            "reviewer_harness": last.get("harness") if last.get("harness") in HARNESS_LABEL else None,
+            "cli_fallback": rd.get("cli_fallback") is True,
             "findings": len(rv["findings"]) if isinstance(rv, dict) and isinstance(rv.get("findings"), list) else None,
             "dispositions": counts})
         if rd.get("profile") == "zf1-annot":
@@ -332,6 +342,16 @@ def _orphan_units(root, pid, gaps):
                 gaps.add(uid, "state DONE, not merged")
 
 
+def _google_code(root):
+    """The google code-role choice recorded in models.json, else None."""
+    try:
+        cache = R.models.read_cache(root)
+        code = cache["choices"]["google"].get("google_code")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return code if code in GOOGLE_CODE else None
+
+
 def public_report(root):
     gaps = _Gaps()
     plans = []
@@ -363,7 +383,11 @@ def public_report(root):
             units.append(_unit(root, pid, live.get(u["id"], u), approval.load_unit_state(root, pid, u["id"]),
                                repo, gaps, u["id"] in live))
         plans.append({"plan_id": pid, "units": units})
-    return {"public": True, "plans": plans, "incomplete": gaps.items}
+    rep = {"public": True, "plans": plans, "incomplete": gaps.items}
+    code = _google_code(root)
+    if code:
+        rep["google_code"] = code
+    return rep
 
 
 # ---- private -----------------------------------------------------------------
@@ -528,6 +552,8 @@ def _short(sha):
 
 def render(rep):
     out = ["# glab-overseer report (%s)" % ("public" if rep["public"] else "private"), ""]
+    if rep.get("google_code"):
+        out += ["Google code role: %s" % _cell(rep["google_code"]), ""]
     for p in rep["plans"]:
         if p.get("problem"):
             out += ["## Plan %s" % p["plan_id"], "", "%s; its units cannot be listed." % p["problem"], ""]
@@ -572,8 +598,10 @@ def render(rep):
                 for r in a["reviews"]:
                     for row in r.get("routing", []):
                         out.append(profile_report.render(row))
-                    out.append("  - review r%s by %s %s: %s%s, %s findings, dispositions %s" % (
-                        _cell(r["round"]), _cell(r["reviewer_family"]), _cell(r["reviewer_model"]), _cell(r["verdict"]),
+                    via = " via %s" % HARNESS_LABEL[r["reviewer_harness"]] if r.get("reviewer_harness") else ""
+                    out.append("  - review r%s by %s%s %s: %s%s%s, %s findings, dispositions %s" % (
+                        _cell(r["round"]), _cell(r["reviewer_family"]), via, _cell(r["reviewer_model"]), _cell(r["verdict"]),
+                        " (claude CLI retry)" if r.get("cli_fallback") else "",
                         " (same-family fallback)" if r["same_family_fallback"] else "", _cell(r["findings"]),
                         json.dumps(r["dispositions"], sort_keys=True)))
                 if a["orchestrator_decision"]:
