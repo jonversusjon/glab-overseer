@@ -10,7 +10,8 @@ import re
 from . import profile
 from .paths import ID_PATTERN, glob_match, has_glob_meta, relpath_problem, valid_id
 
-CAP_MAX = {"workers": 3, "attempts": 2, "review_rounds": 3}
+CAP_MAX = {"workers": 12, "attempts": 2, "review_rounds": 3}  # the largest value a plan may declare
+CAP_DEFAULT = {"workers": 3, "attempts": 2, "review_rounds": 3}  # what a plan that omits a cap gets
 KINDS = ("code", "job", "pr")
 PLAN_KEYS = ("plan_id", "repo", "target_branch", "scope", "caps", "test_globs", "slurm", "units")
 UNIT_KEYS = {
@@ -511,7 +512,7 @@ def normalize_plan(plan):
         "repo": plan["repo"],
         "target_branch": plan["target_branch"],
         "scope": sorted(set(plan.get("scope") or [])),
-        "caps": dict(CAP_MAX, **(plan.get("caps") or {})),
+        "caps": dict(CAP_DEFAULT, **(plan.get("caps") or {})),
         "test_globs": sorted(set(plan.get("test_globs") or [])),
         "units": [normalize_unit(u, plan["target_branch"]) for u in plan["units"]],
     }

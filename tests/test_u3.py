@@ -421,13 +421,16 @@ class CrashTests(Case):
 class SlotTests(Case):
     def test_cap_counts_across_plans_and_kinds(self):
         self.approve("other", 1)
+        self.approve("big", 12, workers=12)
         self.launch("j1", kind="author")
         self.launch("j2", kind="job")
         self.launch("j1", plan="other", kind="fixer")
-        self.assertEqual(X.slots_in_use(self.root), 3)
+        for i in range(1, 10):
+            self.launch("j%d" % i, plan="big", kind=("author", "job", "fixer")[i % 3])
+        self.assertEqual(X.slots_in_use(self.root), 12)
         with self.assertRaises(X.SlotsFull):
             self.launch("j3")
-        self.assertEqual(len([i for i in X.iter_invocations(self.root)]), 3)
+        self.assertEqual(len([i for i in X.iter_invocations(self.root)]), 12)
 
     def test_plan_cap_and_project_limit_are_separate(self):
         self.approve("solo", 2, workers=1)
@@ -436,7 +439,10 @@ class SlotTests(Case):
         with self.assertRaisesRegex(X.SlotsFull, "plan solo has 1 of its 1"):
             self.launch("j2", plan="solo")
         self.launch("j2", plan="demo")
-        with self.assertRaisesRegex(X.SlotsFull, "project-wide limit of 3"):
+        self.approve("big", 12, workers=12)
+        for i in range(1, 10):  # 3 in use + 9 = the project-wide limit
+            self.launch("j%d" % i, plan="big")
+        with self.assertRaisesRegex(X.SlotsFull, "project-wide limit of 12"):
             self.launch("j3", plan="demo")
         self.assertEqual(X.slots_in_use(self.root, plan_id="demo"), 2)
 
@@ -491,13 +497,13 @@ class CommandTests(Case):
         rc, out, _ = self.run_cli("status", "--json")
         data = json.loads(out)
         self.assertEqual((rc, data["slots_in_use"], data["plans"]["demo"]["workers_cap"]), (0, 1, 3))
-        self.assertEqual((data["project_limit"], data["plans"]["demo"]["slots_in_use"]), (3, 1))
+        self.assertEqual((data["project_limit"], data["plans"]["demo"]["slots_in_use"]), (12, 1))
         u = data["plans"]["demo"]["units"]["j1"]
         self.assertEqual(u["active"][0]["state"], "RUNNING")
         self.assertEqual((u["attempts"], u["authorization"]["state"]), (1, "approved"))
         self.assertEqual(data["plans"]["demo"]["units"]["j2"]["active"], [])
         rc, out, _ = self.run_cli("status")
-        self.assertIn("slots 1/3 (project 1/3)", out)
+        self.assertIn("slots 1/3 (project 1/12)", out)
         self.assertIn(rec["seq"], out)
 
     def test_wait_exit_codes(self):

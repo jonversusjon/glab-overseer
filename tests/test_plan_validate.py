@@ -266,7 +266,7 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(errs(p), [])
 
     def test_caps_above_limits(self):
-        for k, v in (("workers", 4), ("attempts", 3), ("review_rounds", 4)):
+        for k, v in (("workers", 13), ("attempts", 3), ("review_rounds", 4)):
             p = plan_copy()
             p["caps"] = {k: v}
             self.assertError(p, "caps.%s %d exceeds the maximum" % (k, v))
