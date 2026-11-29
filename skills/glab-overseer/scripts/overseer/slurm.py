@@ -16,6 +16,9 @@ import uuid
 from . import approval, env as E, execution as X, paths, plan as P, store
 
 QUERY_TIMEOUT = 20
+CPU_PARTITION = "cpu"
+REQUEUE_CANCEL_WAIT = 30.0
+CPU_RUNNING_LIMIT = 2  # the cpu partition allows this many running jobs per user
 SACCT_TIMEOUT = 5
 SBATCH_TIMEOUT = 60
 HANDSHAKE_MAX_AGE = 7 * 86400
@@ -32,7 +35,8 @@ TERMINAL = ("COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "NOD
             "BOOT_FAIL", "DEADLINE", "REVOKED")
 LOG_PATTERNS = (("time_limit", re.compile(r"DUE TO TIME LIMIT", re.I)),
                 ("out_of_memory", re.compile(r"oom[-_ ]?kill|out of memory|OUT_OF_MEMORY", re.I)),
-                ("cancelled", re.compile(r"CANCELLED AT|DUE TO (?:PREEMPTION|NODE FAILURE)", re.I)))
+                ("preempted", re.compile(r"DUE TO PREEMPTION", re.I)),
+                ("cancelled", re.compile(r"CANCELLED AT|DUE TO NODE FAILURE", re.I)))
 REJECTION_RE = re.compile("|".join((
     "invalid partition", "invalid account", "invalid qos", "requested node configuration is not available",
     "requested time limit", "memory specification", "job violates accounting/qos policy",
@@ -191,6 +195,30 @@ def check_handshake(root, now=None):
                          "slurm-handshake`" % os.path.realpath(root))
 
 
+def check_cpu_slots(res):
+    """Refuse when the request names the cpu partition and the user already has 2 jobs running on it.
+
+    Only an exact `cpu` in the (comma separated) partition list triggers the check. A failed or
+    timed-out squeue also refuses: unknown is not done.
+    """
+    if CPU_PARTITION not in [p.strip() for p in res["partition"].split(",")]:
+        return
+    r = _tool(["squeue", "--me", "-h", "-t", "RUNNING", "-o", "%T|%P"], QUERY_TIMEOUT)
+    if r["timed_out"] or r["rc"] != 0:
+        raise SlurmError("Slurm dispatch refused: cannot tell how many jobs are running on the %s partition "
+                         "(squeue %s); it allows %d running jobs per user, so an unknown count is not treated as free"
+                         % (CPU_PARTITION, "timed out" if r["timed_out"] else "exited %s" % r["rc"], CPU_RUNNING_LIMIT))
+    running = 0
+    for line in r["stdout"].splitlines():
+        p = [x.strip() for x in line.split("|")]
+        if len(p) >= 2 and p[0] == "RUNNING" and p[-1] == CPU_PARTITION:
+            running += 1
+    if running >= CPU_RUNNING_LIMIT:
+        raise SlurmError("Slurm dispatch refused: the %s partition allows %d running jobs per user and %d are running; "
+                         "wait for one to finish or use the cpu_preemptible or cpu_batch partition in the plan's slurm block"
+                         % (CPU_PARTITION, CPU_RUNNING_LIMIT, running))
+
+
 def preflight(root, plan, unit, base=None):
     """Everything Slurm dispatch needs before any attempt or submission; returns the resources."""
     res = resources(plan, unit)
@@ -198,6 +226,7 @@ def preflight(root, plan, unit, base=None):
     if problem:
         raise SlurmError(problem)
     check_handshake(root)
+    check_cpu_slots(res)
     return res
 
 
@@ -406,6 +435,27 @@ def judge(squeue, scontrol, sacct, exit_rec, log_hits, logs_partial=False):
     return ("COMPLETED", ev + ["success:" + o for o in ok]) if ok else ("UNCERTAIN", ev + ["no terminal evidence"])
 
 
+def preemption(src):
+    """(preempted reasons, requeued reasons) from the consulted sources of one gather.
+
+    Only records bound to our job count (a mismatch or an unknown identity does not). PREEMPTED
+    in squeue, scontrol or sacct, or `DUE TO PREEMPTION` in the job logs, is preemption; a
+    REQUEUE* state is a requeue that --no-requeue should have prevented.
+    """
+    pre, req = [], []
+    for name in ("squeue", "scontrol", "sacct"):
+        s = src.get(name)
+        if not (s and s.get("outcome") in ("listed", "known") and s.get("identity") != "unknown"):
+            continue
+        state = s.get("state") or ""
+        if state == "PREEMPTED":
+            pre.append("%s_PREEMPTED" % name)
+        elif state.startswith("REQUEUE"):
+            req.append("%s_%s" % (name, state))
+    pre += ["log_" + h for h in (src.get("logs") or {}).get("hits", []) if h.startswith("preempted@")]
+    return pre, req
+
+
 def _evidence_path(inv):
     return os.path.join(inv, "evidence.json")
 
@@ -432,6 +482,16 @@ def gather(inv, intent, launch):
     src["logs"] = {"files": seen, "hits": hits}
     partial = "partial" in seen.values()
     verdict, ev = judge(src["squeue"], src["scontrol"], src["sacct"], exit_rec, hits, partial)
+    pre, req = preemption(src)
+    if req and verdict in ("QUEUED", "RUNNING"):  # a requeued job would run a stale attempt: the caller cancels it and records PREEMPTED
+        src["preempted"] = {"reasons": req, "requeued": True}
+        return "REQUEUED", ev + ["preempted:" + r for r in req], src, exit_rec
+    if pre and verdict not in ("QUEUED", "RUNNING"):
+        src["preempted"] = {"reasons": pre, "requeued": False}
+        ev = ev + ["preempted:" + r for r in pre]
+        if verdict != "FAILED":  # a preempted job is never success and never pending
+            verdict = "FAILED"
+            ev.append("failure:preempted")
     return verdict, ev, src, exit_rec
 
 
@@ -443,7 +503,8 @@ def _record(inv, intent, launch, verdict, ev, src):
     store.write_json_atomic(_evidence_path(inv), {
         "token": intent["token"], "argv_sha256": intent["argv_sha256"], "job_id": launch["job_id"],
         "time": store.utc_now(), "verdict": verdict, "evidence": ev, "sources": src,
-        "sacct_ever_answered": ever})
+        "sacct_ever_answered": ever,
+        **({"preempted": True, "classification": "PREEMPTED"} if src.get("preempted") else {})})
 
 
 def _rc(src, exit_rec):
@@ -466,15 +527,37 @@ def probe(inv, intent, launch, write=False):
         # a confirmed cancellation is a failure for judgment whatever the wrapper recorded
         return {"state": "CANCELLED", "job_id": jid, "verdict": "FAILED"}
     verdict, ev, src, exit_rec = gather(inv, intent, launch)
+    if verdict == "REQUEUED":
+        return _requeued(inv, intent, launch, ev, src, write)
     if verdict in ("QUEUED", "RUNNING"):
         return {"state": verdict, "job_id": jid}
     if write:
         _record(inv, intent, launch, verdict, ev, src)
     if verdict == "UNCERTAIN":
         return {"state": "UNCERTAIN", "job_id": jid, "reason": "no conclusive Slurm evidence", "evidence": ev}
-    return {"state": "EXITED", "rc": 0 if verdict == "COMPLETED" else _rc(src, exit_rec),
-            "signal": exit_rec.get("signal") if exit_rec else None, "job_id": jid,
-            "verdict": verdict, "evidence": ev}
+    return dict({"state": "EXITED", "rc": 0 if verdict == "COMPLETED" else _rc(src, exit_rec),
+                 "signal": exit_rec.get("signal") if exit_rec else None, "job_id": jid,
+                 "verdict": verdict, "evidence": ev}, **({"preempted": True} if src.get("preempted") else {}))
+
+
+def _requeued(inv, intent, launch, ev, src, write):
+    """A job Slurm requeued despite --no-requeue: cancel it (the owned-job abort path), then record PREEMPTED.
+
+    The requeue is noted in preempted.json first so a crash between the note and the cancel cannot
+    lose it. Without `write` nothing is changed and the job still counts as queued.
+    """
+    jid = launch["job_id"]
+    root = _root_of(inv, intent)
+    if not write or root is None:
+        return {"state": "QUEUED", "job_id": jid, "requeued": True}
+    store.write_json_atomic(os.path.join(inv, "preempted.json"), {
+        "token": intent["token"], "preempted": True, "requeued": True, "job_id": jid,
+        "reasons": src["preempted"]["reasons"], "time": store.utc_now()})
+    state = abort(root, inv, intent, confirm_wait=REQUEUE_CANCEL_WAIT)
+    if state != "CANCELLED":  # not confirmed gone yet: the slot stays held and the next poll continues
+        return {"state": "CANCELLING", "job_id": jid, "requeued": True}
+    _record(inv, intent, launch, "FAILED", ev + ["failure:requeued"], src)
+    return {"state": "CANCELLED", "job_id": jid, "verdict": "FAILED", "preempted": True}
 
 
 def find_by_token(token):
@@ -515,7 +598,7 @@ def reconcile(inv, intent, write):
 # ---- submission ----------------------------------------------------------------
 
 def sbatch_argv(name, token, chdir, res, script):
-    a = ["sbatch", "--parsable", "--job-name", name, "--comment", token, "--chdir", chdir,
+    a = ["sbatch", "--parsable", "--no-requeue", "--job-name", name, "--comment", token, "--chdir", chdir,
          "--output", os.path.join(chdir, "slurm-%j.out"), "--error", os.path.join(chdir, "slurm-%j.err"),
          "--partition", res["partition"]]
     if "account" in res:

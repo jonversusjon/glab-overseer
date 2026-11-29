@@ -152,7 +152,7 @@ def prohibited_name(path):
 
 def caps_of(plan):
     """Caps with U1's defaults for any that the plan does not set."""
-    return dict(X.P.CAP_MAX, **(plan.get("caps") or {}))
+    return dict(X.P.CAP_DEFAULT, **(plan.get("caps") or {}))
 
 
 def declared_outputs(unit):

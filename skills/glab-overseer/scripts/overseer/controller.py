@@ -61,7 +61,10 @@ def owner_problems(root, plan_id):
                 out.append("unit %s scope %r widens the approved scope" % (u["id"], g))
         c = approval.load_unit_state(root, plan_id, u["id"])["counters"]
         for k in ("attempts", "review_rounds"):
-            if type(c.get(k)) is not int or c[k] > plan["caps"][k]:
+            used = c.get(k)
+            if k == "attempts" and X._int(used, 0):
+                used -= X.preempted_count(root, plan_id, u["id"])  # preempted attempts do not consume the cap
+            if type(c.get(k)) is not int or used > plan["caps"][k]:
                 out.append("unit %s has %s=%r above the cap %s" % (u["id"], k, c.get(k), plan["caps"][k]))
     if X.slots_in_use(root, False, plan_id) > plan["caps"]["workers"]:
         out.append("more worker slots in use than the approved workers cap")
@@ -454,10 +457,18 @@ def _unit_action(root, plan, u, st, free, after_quota=False):
     if j["status"] == "UNCERTAIN":
         return "resolve", "attempt a%d is UNCERTAIN" % n
     if j["status"] == "FAILED":
-        if n >= plan["caps"]["attempts"]:
+        cls = _dict(os.path.join(adir, "classification.json"))
+        pre = X.preempted_count(root, pid, uid)
+        was_preempted = bool(cls) and cls.get("class") == X.PREEMPTED
+        if was_preempted and pre > X.MAX_PREEMPTED:
+            return "stop", ("attempt a%d was preempted (preemption %d; the limit is %d); an orchestrator decision is needed"
+                            % (n, pre, X.MAX_PREEMPTED))
+        if not was_preempted and n - pre >= plan["caps"]["attempts"]:
             return "stop", "attempt a%d FAILED at the attempts cap" % n
         if not (free[0] > 0 and free[1] > 0):  # a retry needs a plan slot and a project slot, like a dispatch
             return None
+        if was_preempted:
+            return "retry", "(preempted; does not consume an attempt) a%d preemption %d of %d" % (n, pre, X.MAX_PREEMPTED)
         return "retry", "attempt a%d FAILED: %s" % (n, (j.get("reasons") or ["no reason"])[0])
     if u["kind"] == "job":
         return None
@@ -504,6 +515,8 @@ def compute_actions(root, only_plan=None, write=False, after_quota=False, exclud
 
 def format_action(a):
     line = "%s %s" % (a["action"], a["unit"] or "plan:" + a["plan"])
+    if a["detail"].startswith("("):  # a parenthesised qualifier follows the unit directly
+        return line + " " + a["detail"]
     return line + (": " + a["detail"] if a["detail"] else "")
 
 

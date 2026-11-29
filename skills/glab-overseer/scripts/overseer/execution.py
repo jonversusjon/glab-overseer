@@ -34,6 +34,8 @@ RESERVED_NAMES = frozenset("PPID UID EUID GROUPS SHELLOPTS BASHOPTS BASHPID FUNC
                            "IFS PATH HOME SHELL OPTIND OPTARG PS1 PS2 PS4 ENV".split())
 TOKEN_VAR = "OVERSEER_INV_TOKEN"  # exported by run.sh; every payload process inherits it
 BLOCKING_CLASSES = ("QUOTA", "AUTH")
+PREEMPTED = "PREEMPTED"
+MAX_PREEMPTED = 3  # preempted attempts tolerated per unit; the next one is an owner stop
 SIGNALS = ("TERM", "INT", "HUP")
 BAD = object()  # a record file exists but is unreadable or not an object
 ATTEMPT_RE = re.compile(r"^a([1-9][0-9]*)$")
@@ -395,12 +397,42 @@ def check_slots(root, plan_id, cap):
 
 # ---- attempts --------------------------------------------------------------
 
-def record_classification(root, plan_id, unit_id, n, cls):
-    """Record how an attempt ended (for example QUOTA or AUTH); read by allocate_attempt."""
+def record_classification(root, plan_id, unit_id, n, cls, **extra):
+    """Record how an attempt ended (for example QUOTA, AUTH or PREEMPTED); read by allocate_attempt."""
     if not isinstance(cls, str) or not cls:
         raise ExecutionError("classification must be a non-empty string")
     store.write_json_atomic(os.path.join(paths.attempt_dir(root, plan_id, unit_id, n), "classification.json"),
-                            {"class": cls, "time": store.utc_now()})
+                            dict(extra, **{"class": cls, "time": store.utc_now()}))
+
+
+def invocation_preempted(inv):
+    """True when the invocation's own records show the scheduler preempted (or requeued) its job.
+
+    Read from preempted.json or evidence.json, each only when bound to the invocation's token."""
+    intent = _load(os.path.join(inv, "intent.json"))
+    if not isinstance(intent, dict):
+        return False
+    for name in ("preempted.json", "evidence.json"):
+        rec = _load(os.path.join(inv, name))
+        if isinstance(rec, dict) and rec.get("token") == intent.get("token") and rec.get("preempted") is True:
+            return True
+    return False
+
+
+def preempted_count(root, plan_id, unit_id):
+    """Attempts of a unit classified PREEMPTED, counted from the records (no mutable counter)."""
+    adir = os.path.join(paths.unit_dir(root, plan_id, unit_id), "attempts")
+    n = 0
+    for a in _sorted_dirs(adir, ATTEMPT_RE):
+        c = _load(os.path.join(adir, a, "classification.json"))
+        if isinstance(c, dict) and c.get("class") == PREEMPTED:
+            n += 1
+    return n
+
+
+def consumed_attempts(root, plan_id, unit_id, n):
+    """Attempts counted against caps.attempts: the latest attempt number less the preempted ones."""
+    return max(0, n - preempted_count(root, plan_id, unit_id))
 
 
 def _unit_of(plan, unit_id):
@@ -451,9 +483,13 @@ def allocate_attempt(root, plan_id, unit_id, after_quota=False):
     """Create attempts/a<N> exclusively; returns (N, directory)."""
     plan, st, last = _admit(root, plan_id, unit_id, after_quota)
     n = last + 1
-    if n > plan["caps"]["attempts"]:
+    pre = preempted_count(root, plan_id, unit_id)
+    if pre > MAX_PREEMPTED:
+        raise ExecutionError("unit %s was preempted %d times, above the limit of %d; an owner decision is needed"
+                             % (unit_id, pre, MAX_PREEMPTED))
+    if n - pre > plan["caps"]["attempts"]:  # preempted attempts do not consume the cap
         raise ExecutionError("unit %s would need attempt %d, above the attempts cap %d"
-                             % (unit_id, n, plan["caps"]["attempts"]))
+                             % (unit_id, n - pre, plan["caps"]["attempts"]))
     adir = paths.attempt_dir(root, plan_id, unit_id, n)
     os.makedirs(os.path.dirname(adir), exist_ok=True)
     marker = os.path.join(adir, "allocated.json")
@@ -986,6 +1022,7 @@ def collect_status(root, write=False):
             st = approval.load_unit_state(root, pid, u["id"])
             units[u["id"]] = dict(
                 dict((f, st[f]) for f in approval.FACETS), kind=u["kind"], attempts=st["counters"]["attempts"],
+                preempted=preempted_count(root, pid, u["id"]),
                 **({"pr": st["closure"].get("pr")} if u["kind"] == "pr" else {}),
                 active=[{"attempt": i["attempt"], "invocation": i["seq"], "kind": i["kind"],
                          "state": i["status"]["state"], "pid": i["status"].get("pid"),
@@ -1013,6 +1050,7 @@ def run_status(args):
             print("  %s (%s) auth=%s exec=%s closure=%s tracker=%s attempts=%d" % (
                 uid, u["kind"], u["authorization"].get("state"), u["execution"].get("state"),
                 u["closure"].get("state"), u["tracker"].get("state", "-"), u["attempts"])
+                  + (" preempted=%d" % u["preempted"] if u["preempted"] else "")
                   + (" pr=#%s" % u["pr"] if u["kind"] == "pr" and u.get("pr") is not None else ""))
             for a in u["active"]:
                 print("    a%d/%s %s %s" % (a["attempt"], a["invocation"], a["state"],
