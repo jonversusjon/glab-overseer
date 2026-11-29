@@ -1,0 +1,24 @@
+[
+ {
+  "candidate": "<SHA>",
+  "dispositions": {},
+  "findings": 0,
+  "reviewer_family": "google",
+  "reviewer_model": "gemini-9-flash-high",
+  "round": 1,
+  "same_family_fallback": false,
+  "state": "complete",
+  "verdict": "PASS"
+ },
+ {
+  "candidate": "<SHA>",
+  "dispositions": {},
+  "findings": 0,
+  "reviewer_family": "claude",
+  "reviewer_model": "sonnet",
+  "round": 2,
+  "same_family_fallback": true,
+  "state": "complete",
+  "verdict": "PASS"
+ }
+]

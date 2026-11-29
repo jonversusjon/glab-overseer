@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -74,3 +75,49 @@ class TmpCase(unittest.TestCase):
     def cli(self, *args, **kw):
         return subprocess.run([sys.executable, ENTRY] + list(args), cwd=kw.get("cwd", self.root),
                               env=self.env(), capture_output=True, text=True, timeout=60)
+
+
+# ---- fake claude and agy for model-ID checks --------------------------------
+
+CLAUDE_UNKNOWN_MODEL = ("There's an issue with the selected model (%s). "
+                        "It may not exist or you may not have access to it.")
+AGY_ONLY_ID = re.compile(r"^claude-(opus|sonnet|haiku)-\d+(-\d+)*-(low|medium|high|xhigh|max)$")
+
+
+def fake_claude_script(log, payload_path, rc_for_known=0):
+    """A fake `claude`: logs argv, then rejects any --model the real CLI does not know.
+
+    Known: opus, sonnet, haiku and claude-<family>-<digits...> with no effort suffix. Anything
+    else (such as an agy-only ID like claude-opus-5-5-high) exits 1 with the real message."""
+    return """#!/bin/sh
+echo "claude $*" >> '%(log)s'
+case "$1" in --version) echo "claude 0.0"; exit 0;; esac
+model=""; prev=""
+for a in "$@"; do
+  if [ "$prev" = "--model" ]; then model="$a"; fi
+  prev="$a"
+done
+bad=0
+case "$model" in
+  opus|sonnet|haiku) ;;
+  claude-opus-[0-9]*|claude-sonnet-[0-9]*|claude-haiku-[0-9]*)
+    case "$model" in *-low|*-medium|*-high|*-xhigh|*-max) bad=1;; esac ;;
+  *) bad=1 ;;
+esac
+if [ "$bad" = 1 ]; then
+  echo "There's an issue with the selected model ($model). It may not exist or you may not have access to it." >&2
+  exit 1
+fi
+cat '%(payload)s'
+exit %(rc)d
+""" % {"log": log, "payload": payload_path, "rc": rc_for_known}
+
+
+def fake_agy_script(log, payload_path, rc=0):
+    """A fake `agy` that accepts any model (including claude-opus-5-5-high) and prints a payload."""
+    return """#!/bin/sh
+echo "agy $*" >> '%(log)s'
+case "$1" in --version) echo "agy 0.0"; exit 0;; esac
+cat '%(payload)s'
+exit %(rc)d
+""" % {"log": log, "payload": payload_path, "rc": rc}

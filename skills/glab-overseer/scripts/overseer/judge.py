@@ -381,10 +381,18 @@ def judge_unit(root, plan_id, unit, test_timeout=TEST_TIMEOUT):
             cls, ev = execution_evidence(profile_recovery.effective_workers(relevant))
         except (profile_recovery.RecoveryError, JudgeError) as e:
             cls, ev = "failure", dict(ev, reason=str(e))
+    preempted = [i for i in invs if X.invocation_preempted(i["path"])]
+    if preempted and cls != "uncertain":  # a preempted attempt is a failure whatever else was recorded; its worktree is not examined
+        cls = "failure"
     if unit["kind"] == "code":
         j = _judge_code(root, plan_id, unit, n, adir, cls, ev, test_timeout)
     else:
         j = _judge_job(unit, adir, cls, ev)
+    if preempted and cls == "failure":
+        j.update(status="FAILED", preempted=True, classification=X.PREEMPTED)
+        j["reasons"].insert(0, "preempted:invocation=%s" % preempted[-1]["seq"])
+        X.record_classification(root, plan_id, unit["id"], n, X.PREEMPTED, preempted=True,
+                                invocation=preempted[-1]["seq"])
     j["invocation_token"] = (X._load(os.path.join(invs[-1]["path"], "intent.json")) or {}).get("token")
     return _record(root, plan_id, unit, n, adir, j)
 

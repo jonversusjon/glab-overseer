@@ -8,6 +8,10 @@ State lives under `.overseer/` in the project root. Every command below acts on 
 
 A unit is READY when every unit in `needs` is closed. A code unit is closed when its pull request is merged. A job unit is closed when its judgment is DONE, including an orchestrator-resolved DONE. A pr unit is closed when its pull request is open (closure `closed`, via `pr opened`). A worker process exiting closes nothing.
 
+## Auth and transport probes on a google-host project
+
+When `models.json` records an agy-served Claude reviewer (`review_harness: agy`), `survey --probe-auth` checks it twice and labels each check by harness: `auth claude via agy (MODEL)` launches `choices.claude.review` through agy, and `auth claude via claude CLI (MODEL)` launches `review_cli` through the `claude` binary (the `claude` CLI does not know agy-only IDs). `auth google via agy` is the third line. Either failing is reported as failed and never masks the other; `survey.json` keeps them as `auth_probe.claude_via_agy`, `auth_probe.claude` and `auth_probe.google`, each with `harness` and `model`. `probe-transport` likewise probes the `claude` binary with `review_cli`. Other projects print and record what they always did.
+
 ## Actions
 
 `dispatch [--unit U] [--plan P] [--after-quota]`. Without `--unit`, dispatches every READY unit while slots remain (3 per project). A code unit gets a worktree on a branch `overseer/PLAN/UNIT/aN` cut from the freshly fetched target and an author invocation. A job unit gets its command with `OVERSEER_OUT` and runs in the project checkout, so `dispatch` refuses a job while that checkout lacks the merge commit of any code unit in its `needs` (transitively); update the checkout to the target (`git pull --ff-only origin TARGET` on the target branch) and dispatch again. `--after-quota` allows a new attempt after a QUOTA or AUTH failure and needs the owner's agreement. Each dispatch uses an attempt; at most 2 per unit.

@@ -292,7 +292,7 @@ class Submission(SlurmCase):
         rec = self.dispatch()
         adir = os.path.dirname(os.path.dirname(rec["dir"]))
         tok = rec["token"]
-        want = ("--parsable --job-name overseer-j1-a1-%s --comment %s --chdir %s --output %s/slurm-%%j.out "
+        want = ("--parsable --no-requeue --job-name overseer-j1-a1-%s --comment %s --chdir %s --output %s/slurm-%%j.out "
                 "--error %s/slurm-%%j.err --partition batch-cpu --account lab-account --time 00:30:00 --mem 2G "
                 "--cpus-per-task 2 %s" % (tok[:8], tok, adir, adir, adir, rec["run_sh"]))
         self.assertEqual(self.calls(), [want])

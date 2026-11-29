@@ -398,7 +398,8 @@ def _run_review(root, plan_id, unit, retry, timeout, max_chars):
         if c["state"] == "ok":
             store.write_json_atomic(os.path.join(rdir, "review.json"), c["review"])
             rd = _update_round(root, rdir, lambda r: r.update(state="complete", verdict=c["review"]["verdict"],
-                                                              harness=c["harness"], model=c["model"]))
+                                                              reviewer_family=c["family"], harness=c["harness"],
+                                                              model=c["model"]))
             break
         if c["classification"] in ("QUOTA", "AUTH") and fam != host:
             why = "%s from %s %s via %s" % (c["classification"], fam, model, harness)

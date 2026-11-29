@@ -1,6 +1,6 @@
 # Backends: laptop and Slurm
 
-The supervisor picks the backend per launch: `slurm` when `survey` found all of `sbatch`, `squeue`, `scontrol`, `sacct` and `sinfo` and `sinfo` answered, and the environment variable `OVERSEER_DISABLE_SLURM` is not `1`, `true` or `yes`; otherwise `local`. Run `overseer.py survey` again after the environment changes.
+The supervisor picks the backend per launch: `slurm` when `survey` found all of `sbatch`, `squeue`, `scontrol`, `sacct` and `sinfo` and `sinfo` answered, and the environment variable `OVERSEER_DISABLE_SLURM` is not `1`, `true` or `yes`; otherwise `local`. Run `overseer.py survey` again after the environment changes. Slurm or local is the overseer's choice per run; `OVERSEER_DISABLE_SLURM=1` forces local for the commands it is set on. Executors that run as Slurm jobs are authors, fixers and job units; reviews, reproductions, tests and `nonvacuous` run in the supervisor process.
 
 ## Local (laptop or any non-Slurm host)
 
@@ -14,6 +14,36 @@ Never run an agent on a login node. The supervisor refuses a local launch on a h
 2. Give the plan a `slurm` block (`partition`, `time`, and one of `mem` or `mem_per_cpu`; `account`, `qos`, `gres`, `cpus` optional). Walltime must be finite. Never set both `mem` and `mem_per_cpu`. Code units need the block too, because their authors run as batch jobs.
 3. From inside the allocation run `overseer.py slurm-handshake --plan PLAN_ID`. It submits a small job that writes a nonce under the project and checks the controller sees it. A handshake is valid for 7 days; dispatch refuses without one. `--timeout S` and `--poll S` tune the wait.
 4. Dispatch as usual. Each worker's wrapper records `start.json` before the payload and `exit.json` after it, keyed by an attempt token.
+
+## Partitions, shared limits and workers
+
+Workers: default 3, maximum 12 (project-wide 12). Keep local workers low on a shared allocation; Slurm executors may use up to 12.
+
+Partitions on the lab cluster:
+
+| Partition | Per-user limit | Wait | Kill risk | Max time |
+|---|---|---|---|---|
+| `cpu` | 2 running jobs (QOS) | priority | none | 12h default / 5 d |
+| `cpu_batch` | no 2-job cap | longer queues | none | 3 d / 14 d |
+| `cpu_preemptible` | 100 running / 512 submitted | near-zero wait (owner's report) | killed with 10 s grace | 3 d / 14 d |
+| `preemptible` (GPU-capable) | 100 / 512 | near-zero wait (owner's report) | same | 12h / 14 d |
+| `quick_preemptible` | 4 / 8 | - | same | 2 h |
+| `gpu`, `gpu_batch`, `*_high_mem` | per partition | priority | none | see the cluster reference |
+
+Near-zero wait is the owner's report, not a measured guarantee.
+
+Shared-user limits. Limits are per user, so every lane of the same user counts against them: other overseers' jobs and interactive sessions use the same 2 `cpu` slots. The supervisor refuses `cpu` when 2 `cpu` jobs are already running.
+
+When to prefer:
+- `cpu_preemptible` for short, restartable executor jobs (the default recommendation).
+- `cpu_batch` for work that must not be killed.
+- `cpu` at most 2 running jobs, usually already taken by interactive sessions.
+
+Always write `partition` in the plan `slurm` block: the plan default, and per unit when they differ. `plan split` cannot change a `slurm` block.
+
+## Preemption
+
+Executors are submitted with `--no-requeue`, so the scheduler never restarts a killed job in place. A preempted executor is recorded PREEMPTED (from `squeue`, `scontrol`, `sacct` or the job logs) and retried as a new attempt from a fresh worktree. Preemptions do not consume the attempts cap, up to 3 per unit; after the third, `next` prints a `stop` line and the owner decides.
 
 ## Terminal evidence and UNCERTAIN
 
