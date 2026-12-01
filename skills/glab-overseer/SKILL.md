@@ -80,7 +80,7 @@ The host family writes code; the other family reviews. The supervisor resolves n
 
 | | orchestrate | write code | review |
 |---|---|---|---|
-| Claude Code host | `opus` | `sonnet` | newest Google flash |
+| Claude Code host | `opus` | `sonnet` | newest Google hydrogen-high |
 | Antigravity host (Google) | newest Carbon-high (argon or pro if no Carbon) | newest Hydrogen-high (the plan model if no Hydrogen) | newest Claude Opus-high served through `agy -p` (Sonnet-high if no Opus) |
 
 Antigravity host choices. Plan is the newest `carbon-high` model, falling back to the newest argon or pro model. Code defaults to the newest `hydrogen-high` model, falling back to the plan model. Neon models are recognised but never chosen by default. Pick the code model with `overseer.py models --host google --google-code hydrogen|carbon|orchestrator`: `hydrogen` is the default, `carbon` uses the plan model, `orchestrator` uses the listed "Orchestrator (Carbon)" entry. The choice is stored in `.overseer/models.json` (`choices.google.google_code`) and `models` prints it as `(code: NAME)`. Changing it re-resolves; `--refresh` re-resolves anyway. An existing `models.json` from before these defaults keeps working until you run `models --refresh`.

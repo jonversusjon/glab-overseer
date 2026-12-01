@@ -24,13 +24,16 @@ def fixture(name):
 G4 = fixture("agy_models_gemini4.txt")
 OLD = fixture("agy_models.txt")
 
-# Frozen from the base commit (3ef813e) running `models --host claude` on 2026-11-28.
+# Frozen from base (3ef813e, `models --host claude`); re-frozen for the reviewer id and fixtures only.
 BASE_CLAUDE = {
-    "agy_models.txt": "8810ee3a523040c774cc7afdcbd5d8e67f1fddf9311eab50152dfa569eef3ed0",
-    "agy_models_gemini4.txt": "865417e6dd6896fa0e0584e131744868b18b108a063e7b639e15f8eb550fb230",
+    "agy_models.txt": "529611c39e46138df278f6587565e3c147691a9f6279b227fe2a0481b9ede05e",
+    "agy_models_gemini4.txt": "e9b2d9ac70269d39fb1bf4f1fa934a49a20afba78002d4211f25d7a9f277acf5",
 }
-BASE_CLAUDE_STDOUT = ("host: claude (resolved DATE)\nclaude: plan=opus, code=sonnet, review=haiku\n"
-                      "google: plan=gemini-4-argon-high, code=gemini-4-argon-high, review=gemini-3.8-flash-high\n")
+# Same as base apart from the reviewer id (review = newest hydrogen-high).
+BASE_CLAUDE_STDOUT = {name: ("host: claude (resolved DATE)\nclaude: plan=opus, code=sonnet, review=haiku\n"
+                             "google: plan=gemini-4-argon-high, code=gemini-4-argon-high, review=%s\n" % rev)
+                      for name, rev in (("agy_models.txt", "gemini-3.8-hydrogen-high"),
+                                        ("agy_models_gemini4.txt", "gemini-4-hydrogen-high"))}
 
 
 def listing(*ids):
@@ -99,35 +102,35 @@ class ParserTests(unittest.TestCase):
         self.assertIsNone(models.parse_gemini_id("gemini-pro-orchestrator"))
         for code in (None, "hydrogen", "carbon"):
             picked = models.resolve_google(models.parse_listing(listing(
-                "gemini-9-neon-high", "gemini-1-flash-high", "gemini-3-argon-high")), code)
+                "gemini-9-neon-high", "gemini-1-hydrogen-high", "gemini-3-argon-high")), code)
             self.assertNotIn("neon", picked["plan"] + picked["code"])
 
     def test_carbon_and_hydrogen_resolution_on_gemini4_listing(self):
         r = models.resolve_google(models.parse_listing(G4), "hydrogen")
         self.assertEqual(r, {"plan": "gemini-4-carbon-high", "code": "gemini-4-hydrogen-high",
-                             "review": "gemini-3.8-flash-high"})
+                             "review": "gemini-4-hydrogen-high"})
 
     def test_newest_carbon_and_hydrogen_win(self):
-        ids = ["gemini-1-flash-high", "gemini-4-carbon-high", "gemini-4.1-carbon-high", "gemini-5-argon-high",
+        ids = ["gemini-1-hydrogen-high", "gemini-4-carbon-high", "gemini-4.1-carbon-high", "gemini-5-argon-high",
                "gemini-4-hydrogen-high", "gemini-4.1-hydrogen-high", "gemini-4.1-hydrogen-low"]
         r = models.resolve_google([(i, "") for i in ids], "hydrogen")
         self.assertEqual((r["plan"], r["code"]), ("gemini-4.1-carbon-high", "gemini-4.1-hydrogen-high"))
 
     def test_without_carbon_plan_falls_back_to_legacy_ranking(self):
-        ids = ["gemini-1-flash-high", "gemini-3.1-pro-high", "gemini-4-argon-high", "gemini-4-hydrogen-high"]
+        ids = ["gemini-1-hydrogen-high", "gemini-3.1-pro-high", "gemini-4-argon-high", "gemini-4-hydrogen-high"]
         r = models.resolve_google([(i, "") for i in ids], "hydrogen")
         self.assertEqual((r["plan"], r["code"]), ("gemini-4-argon-high", "gemini-4-hydrogen-high"))
 
-    def test_without_hydrogen_code_equals_plan(self):
-        ids = ["gemini-1-flash-high", "gemini-4-carbon-high", "gemini-4-hydrogen-low"]
+    def test_only_old_hydrogen_high_is_still_the_code_model(self):
+        ids = ["gemini-1-hydrogen-high", "gemini-4-carbon-high", "gemini-4-hydrogen-low"]
         r = models.resolve_google([(i, "") for i in ids], "hydrogen")
-        self.assertEqual((r["plan"], r["code"]), ("gemini-4-carbon-high", "gemini-4-carbon-high"))
+        self.assertEqual((r["plan"], r["code"]), ("gemini-4-carbon-high", "gemini-1-hydrogen-high"))
 
     def test_only_high_ids_are_chosen(self):
-        ids = ["gemini-1-flash-high", "gemini-4-carbon-xhigh", "gemini-4-carbon-low", "gemini-3.1-pro-high",
+        ids = ["gemini-1-hydrogen-high", "gemini-4-carbon-xhigh", "gemini-4-carbon-low", "gemini-3.1-pro-high",
                "gemini-4-hydrogen-xhigh"]
         r = models.resolve_google([(i, "") for i in ids], "hydrogen")
-        self.assertEqual((r["plan"], r["code"]), ("gemini-3.1-pro-high",) * 2)
+        self.assertEqual((r["plan"], r["code"]), ("gemini-3.1-pro-high", "gemini-1-hydrogen-high"))
 
     def test_orchestrator_and_carbon_modes(self):
         entries = models.parse_listing(G4)
@@ -135,7 +138,7 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(models.resolve_google(entries, "carbon")["code"], "gemini-4-carbon-high")
 
     def test_orchestrator_prefers_label_then_id_then_errors(self):
-        base = [("gemini-4-carbon-high", ""), ("gemini-1-flash-high", "")]
+        base = [("gemini-4-carbon-high", ""), ("gemini-1-hydrogen-high", "")]
         by_label = base + [("orch-x", "Orchestrator (Carbon)"), ("gemini-pro-orchestrator", "other")]
         self.assertEqual(models.resolve_google(by_label, "orchestrator")["code"], "orch-x")
         by_id = base + [("gemini-pro-orchestrator", "")]
@@ -161,9 +164,9 @@ class CliTests(Case):
         c = self.state()["choices"]
         self.assertEqual({k: c["google"][k] for k in ("plan", "code", "review", "google_code")},
                          {"plan": "gemini-4-carbon-high", "code": "gemini-4-hydrogen-high",
-                          "review": "gemini-3.8-flash-high", "google_code": "hydrogen"})
+                          "review": "gemini-4-hydrogen-high", "google_code": "hydrogen"})
         self.assertIn("google: plan=gemini-4-carbon-high, code=gemini-4-hydrogen-high, "
-                      "review=gemini-3.8-flash-high (code: hydrogen)", out)
+                      "review=gemini-4-hydrogen-high (code: hydrogen)", out)
         self.assertEqual(c["claude"], {"plan": "opus", "code": "sonnet", "review": "claude-opus-5-5-high",
                                        "review_harness": "agy", "review_cli": "haiku"})
         self.assertEqual(err, "")
@@ -192,13 +195,13 @@ class CliTests(Case):
         self.assertEqual(self.calls(), [])
 
     def test_orchestrator_missing_from_listing_is_an_error(self):
-        self.agy(listing("gemini-4-carbon-high", "gemini-1-flash-high"))
+        self.agy(listing("gemini-4-carbon-high", "gemini-1-hydrogen-high"))
         rc, _, err = self.cli("models", "--host", "google", "--google-code", "orchestrator")
         self.assertEqual(rc, 1)
         self.assertIn("Orchestrator", err)
 
     def test_no_claude_model_listed_keeps_roles_and_warns(self):
-        self.agy(listing("gemini-4-carbon-high", "gemini-1-flash-high"))
+        self.agy(listing("gemini-4-carbon-high", "gemini-1-hydrogen-high"))
         rc, _, err = self.cli("models", "--host", "google")
         self.assertEqual(rc, 0)
         self.assertEqual(self.state()["choices"]["claude"], dict(models.CLAUDE_ROLES))
@@ -210,14 +213,15 @@ class CliTests(Case):
         rc, out, _ = self.cli("models", "--host", "google")
         self.assertEqual(rc, 0)
         g = self.state()["choices"]["google"]
-        self.assertEqual((g["plan"], g["code"]), ("gemini-4-argon-high",) * 2)
+        self.assertEqual((g["plan"], g["code"], g["review"]),
+                         ("gemini-4-argon-high", "gemini-3.8-hydrogen-high", "gemini-3.8-hydrogen-high"))
         self.assertEqual(self.state()["choices"]["claude"]["review"], "claude-opus-5-5-high")
 
 
 class CacheTests(Case):
     def legacy_record(self, **claude_extra):
         g = {"available": True, "plan": "gemini-9-argon-high", "code": "gemini-9-argon-high",
-             "review": "gemini-9-flash-high"}
+             "review": "gemini-9-hydrogen-high"}
         return {"date": DAY.isoformat(), "host": "google", "raw": "x",
                 "choices": {"claude": dict(models.CLAUDE_ROLES, **claude_extra), "google": g}}
 
@@ -271,7 +275,7 @@ class ClaudeHostFrozenTests(Case):
                 shutil.rmtree(os.path.join(self.root, ".overseer"))
                 rc, out, err = self.cli("models", "--host", "claude")
                 day = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
-                self.assertEqual((rc, out.replace(day, "DATE"), err), (0, BASE_CLAUDE_STDOUT, ""))
+                self.assertEqual((rc, out.replace(day, "DATE"), err), (0, BASE_CLAUDE_STDOUT[name], ""))
 
 
 if __name__ == "__main__":
