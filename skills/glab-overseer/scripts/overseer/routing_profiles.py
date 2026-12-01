@@ -80,7 +80,10 @@ class _Reader:
             kpos = self.i
             if self.t[kpos:kpos + 1] != '"':
                 raise _Syntax(kpos, "expected a string key")
-            key, self.i = self.dec.raw_decode(self.t, kpos)
+            try:
+                key, self.i = self.dec.raw_decode(self.t, kpos)
+            except ValueError:
+                raise _Syntax(kpos, "invalid JSON string key")
             if key in out:
                 raise _Syntax(kpos, "duplicate key %r" % key)
             self.ws()
@@ -155,7 +158,7 @@ def family(model):
 
 
 def check_name(name):
-    if not isinstance(name, str) or not NAME_RE.match(name):
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         raise ProfileError(["profile name %r must match %s" % (name, NAME_RE.pattern)])
     if name in RESERVED:
         raise ProfileError(["profile name %r is reserved and cannot name a routing profile" % name])
@@ -403,7 +406,7 @@ def validate(prof, lists):
             if fam != "anthropic":
                 errs.append(prof.err("%s: model %r does not match harness claude (aliases %s or claude-* ids)"
                                      % (label, m, ", ".join(CLAUDE_ALIASES)), *path, "model"))
-            elif m not in CLAUDE_ALIASES and not CLAUDE_ID.match(m):
+            elif m not in CLAUDE_ALIASES and not CLAUDE_ID.fullmatch(m):
                 errs.append(prof.err("%s: unknown model %r (claude alias/pattern check)" % (label, m),
                                      *path, "model"))
     errs.extend(same_family_errors(prof))

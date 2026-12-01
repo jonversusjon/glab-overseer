@@ -191,6 +191,23 @@ class Refusals(Base):
             RP.load(p)
         self.assertIn("%s:3: invalid JSON" % p, cm.exception.errors[0])
 
+    def test_malformed_key_is_profile_error_with_line(self):
+        p = self.write(None, text='{\n  "format": 1,\n  "bad\\q": 1\n}\n')
+        with self.assertRaises(RP.ProfileError) as cm:
+            RP.load(p)
+        self.assertIn("%s:3: invalid JSON" % p, cm.exception.errors[0])
+
+    def test_trailing_newline_name_refused(self):
+        with self.assertRaises(RP.ProfileError):
+            RP.check_name("t1\n")
+        self.assertEqual(RP.check_name("t1"), "t1")
+
+    def test_trailing_newline_claude_model_refused(self):
+        def f(o):
+            o["review_fallback"][1]["model"] = "claude-sonnet-5-5\n"
+        p, errs = self.validate(f)
+        self.assertTrue(any("unknown model" in e for e in errs), errs)
+
     def test_name_must_match_file(self):
         o = copy.deepcopy(BASE)
         o["name"] = "other"
