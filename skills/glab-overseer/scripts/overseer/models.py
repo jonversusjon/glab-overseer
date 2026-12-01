@@ -11,8 +11,7 @@ FAMILIES = ("claude", "google")
 MAX_AGE_DAYS = 30
 LIST_TIMEOUT = 60
 _PRO = re.compile(r"^gemini-(\d+(?:\.\d+)*)-(argon|carbon|pro)-high$")
-_FLASH = re.compile(r"^gemini-(\d+(?:\.\d+)*)-(flash)-high$")
-_RANK = {"argon": 3, "carbon": 2, "pro": 1, "flash": 0, "hydrogen": 0}
+_RANK = {"argon": 3, "carbon": 2, "pro": 1, "hydrogen": 0}
 # Gemini 4 families. Neon is recognised but never chosen by default.
 _GEMINI = re.compile(r"^gemini-(\d+(?:\.\d+)*)-(neon|carbon|hydrogen|argon)-(xhigh|high|medium|low)$")
 _CARBON = re.compile(r"^gemini-(\d+(?:\.\d+)*)-(carbon)-high$")
@@ -70,11 +69,11 @@ def resolve_google(entries, google_code=None):
     With a value (hydrogen|carbon|orchestrator) plan prefers the newest carbon, and code follows it."""
     ids = [i for i, _ in entries if i.startswith("gemini-")]
     top = _best(ids, _PRO)
-    review = _best(ids, _FLASH)
+    review = _best(ids, _HYDROGEN)
     if top is None:
         raise ModelError("no eligible plan/code model (gemini-<v>-(argon|carbon|pro)-high) in listing")
     if review is None:
-        raise ModelError("no eligible review model (gemini-<v>-flash-high) in listing")
+        raise ModelError("no eligible review model (gemini-<v>-hydrogen-high) in listing")
     if google_code is None:
         return {"plan": top, "code": top, "review": review}
     if google_code not in GOOGLE_CODE_CHOICES:

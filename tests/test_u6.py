@@ -112,11 +112,11 @@ class Review(Case):
         self.reviewer("agy", agy_out(PASS, "rev-conv"))
         rc, res, err = self.review()
         self.assertEqual((rc, res["verdict"], res["state"], res["reviewer_family"], res["model"]),
-                         (0, "PASS", "complete", "google", "gemini-9-flash-high"), err)
+                         (0, "PASS", "complete", "google", "gemini-9-hydrogen-high"), err)
         (name, cwd, argv, count), = self.calls()
         self.assertEqual((name, count), ("agy", "0"))
         self.assertFalse(cwd.startswith(self.wt()))
-        self.assertIn("gemini-9-flash-high", argv)
+        self.assertIn("gemini-9-hydrogen-high", argv)
         rd = jload(os.path.join(self.rdir(), "round.json"))
         self.assertEqual((rd["state"], rd["candidate"], rd["same_family_fallback"]), ("complete", self.state_cand(), False))
         self.assertEqual(rd["calls"][0]["session_id"], "rev-conv")

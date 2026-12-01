@@ -98,7 +98,7 @@ class Chain(Case):
         rc, res, err = self.review()
         self.assertEqual((rc, res["state"], res["verdict"]), (0, "complete", "PASS"), err)
         self.assertEqual((res["reviewer_family"], res["harness"], res["model"], res["cli_fallback"],
-                          res["same_family_fallback"]), ("google", "agy", "gemini-3.8-flash-high", True, True))
+                          res["same_family_fallback"]), ("google", "agy", "gemini-4-hydrogen-high", True, True))
         self.assertEqual([c[0] for c in self.calls()], ["agy", "claude", "agy"])
         rd = self.round_json()
         self.assertEqual([c["purpose"] for c in rd["calls"]], ["primary", "cli-fallback", "fallback"])
@@ -140,7 +140,7 @@ class Chain(Case):
         rc, res, err = self.review()
         self.assertEqual((rc, res["reviewer_family"], res["harness"], res["cli_fallback"]), (0, "google", "agy", False), err)
         argv = jload(os.path.join(self.rdir(), "c1", "argv.json"))["argv"]
-        self.assertEqual(argv[:2] + argv[3:], ["agy", "-p", "--model", "gemini-3.8-flash-high",
+        self.assertEqual(argv[:2] + argv[3:], ["agy", "-p", "--model", "gemini-4-hydrogen-high",
                                                "--dangerously-skip-permissions", "--sandbox", "--output-format", "json"])
 
 

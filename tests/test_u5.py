@@ -89,7 +89,7 @@ class Case(TmpCase):
 
     def write_models(self, host, google=True):
         g = ({"available": True, "plan": "gemini-9-argon-high", "code": "gemini-9-argon-high",
-              "review": "gemini-9-flash-high"} if google else {"available": False, "reason": "agy not found"})
+              "review": "gemini-9-hydrogen-high"} if google else {"available": False, "reason": "agy not found"})
         store.write_json_atomic(os.path.join(self.root, ".overseer", "models.json"), {
             "date": time.strftime("%Y-%m-%d", time.gmtime()), "host": host, "raw": "",
             "choices": {"claude": dict(models.CLAUDE_ROLES), "google": g}})
