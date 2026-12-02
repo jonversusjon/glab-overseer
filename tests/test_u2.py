@@ -90,7 +90,7 @@ class Case(unittest.TestCase):
 
     def write_models(self, google=True, date=None):
         g = ({"available": True, "plan": "gemini-9-argon-high", "code": "gemini-9-argon-high",
-              "review": "gemini-9-flash-high"} if google else {"available": False, "reason": "agy not found"})
+              "review": "gemini-9-hydrogen-high"} if google else {"available": False, "reason": "agy not found"})
         rec = {"date": date or datetime.datetime.now(datetime.timezone.utc).date().isoformat(), "host": "claude",
                "raw": "", "choices": {"claude": dict(models.CLAUDE_ROLES), "google": g}}
         store.write_json_atomic(os.path.join(self.root, ".overseer", "models.json"), rec)
@@ -186,10 +186,10 @@ class EnvTests(Case):
 
 
 class ModelTests(Case):
-    def test_p10_listing_selects_argon_and_flash(self):
+    def test_p10_listing_selects_argon_and_hydrogen(self):
         c = models.resolve_google(models.parse_listing(AGY_MODELS))
         self.assertEqual(c, {"plan": "gemini-4-argon-high", "code": "gemini-4-argon-high",
-                             "review": "gemini-3.8-flash-high"})
+                             "review": "gemini-3.8-hydrogen-high"})
 
     def test_claude_only_listing_errors(self):
         with self.assertRaises(models.ModelError):
@@ -205,7 +205,7 @@ class ModelTests(Case):
                 models.parse_listing(text)
 
     def test_numeric_version_and_tie_order(self):
-        pick = lambda ids: models.resolve_google([(i, "") for i in ids + ["gemini-1-flash-high"]])["plan"]
+        pick = lambda ids: models.resolve_google([(i, "") for i in ids + ["gemini-1-hydrogen-high"]])["plan"]
         self.assertEqual(pick(["gemini-3.9-pro-high", "gemini-3.10-pro-high"]), "gemini-3.10-pro-high")
         self.assertEqual(pick(["gemini-5-pro-high", "gemini-5-carbon-high", "gemini-5-argon-high"]),
                          "gemini-5-argon-high")
@@ -228,7 +228,7 @@ class ModelTests(Case):
         self.shim("agy", "cat '%s'" % os.path.join(FIX, "agy_models.txt"))
         rc, out, _ = self.run_cli("models", "--host", "google")
         self.assertEqual((rc, self.state("models.json")["raw"]), (0, AGY_MODELS))
-        self.assertIn("review=gemini-3.8-flash-high", out)
+        self.assertIn("review=gemini-3.8-hydrogen-high", out)
         self.run_cli("models", "--host", "google")
         self.assertEqual(self.calls(), ["agy models"])  # second call served from cache
         self.run_cli("models", "--host", "google", "--refresh")
@@ -238,7 +238,7 @@ class ModelTests(Case):
         self.shim("agy", "cat '%s'" % os.path.join(FIX, "agy_models.txt"))
         self.run_cli("models", "--host", "claude")
         c = self.state("models.json")["choices"]
-        self.assertEqual((c["google"]["review"], c["google"]["available"]), ("gemini-3.8-flash-high", True))
+        self.assertEqual((c["google"]["review"], c["google"]["available"]), ("gemini-3.8-hydrogen-high", True))
         self.assertEqual(c["claude"]["review"], "haiku")
         self.shim("agy", "echo boom >&2; exit 3")  # a failing listing is not fatal on a claude host
         rc, _, _ = self.run_cli("models", "--host", "claude", "--refresh")
@@ -264,7 +264,7 @@ class ModelTests(Case):
         rc, out, _ = self.run_cli("models", "--host", "google")
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.calls(), ["agy models", "agy models"])
-        self.assertEqual(self.state("models.json")["choices"]["google"]["review"], "gemini-3.8-flash-high")
+        self.assertEqual(self.state("models.json")["choices"]["google"]["review"], "gemini-3.8-hydrogen-high")
 
     def test_agy_failure_and_empty_listing_are_errors(self):
         self.shim("agy", "echo boom >&2; exit 3")
@@ -678,7 +678,7 @@ class ProbeTransportTests(Case):
             self.assertIn("PROBE-OK", f.read())
         calls = [c for c in self.calls() if "--version" not in c]  # each family is probed with its own review model
         self.assertTrue(all("--model haiku" in c for c in calls if c.startswith("claude")), calls)
-        self.assertTrue(all("--model gemini-9-flash-high" in c for c in calls if c.startswith("agy")), calls)
+        self.assertTrue(all("--model gemini-9-hydrogen-high" in c for c in calls if c.startswith("agy")), calls)
         self.assertTrue(any(c.startswith("agy") for c in calls))
         survey_doc = self.state("survey.json")
         self.assertEqual(t["claude"]["path"], os.path.join(self.shims, "claude"))
