@@ -1009,6 +1009,23 @@ def configure_status(p):
     p.add_argument("--json", action="store_true", dest="as_json")
 
 
+def route_label(route):
+    """'gpt-6.2-sol high via codex': how status and the report name a worker launched under a routing profile."""
+    return "%s%s via %s" % (route["model"], " " + route["effort"] if route.get("effort") else "", route["harness"])
+
+
+def unit_route(root, plan_id, unit_id):
+    """The route recorded in the newest author or fixer intent of the unit's latest attempt, else None."""
+    last = None
+    for i in iter_invocations(root, plan_id, unit_id):
+        if i["kind"] in ("author", "fixer"):
+            last = i
+    intent = _load(os.path.join(last["path"], "intent.json")) if last else None
+    route = intent.get("route") if isinstance(intent, dict) else None
+    return route if isinstance(route, dict) and all(isinstance(route.get(k), str)
+                                                     for k in ("harness", "model")) else None
+
+
 def collect_status(root, write=False):
     plans = {}
     pdir = paths.plans_dir(root)
@@ -1028,6 +1045,9 @@ def collect_status(root, write=False):
                          "state": i["status"]["state"], "pid": i["status"].get("pid"),
                          "job_id": i["status"].get("job_id")}
                         for i in act if i["unit_id"] == u["id"]])
+            route = unit_route(root, pid, u["id"]) if u["kind"] == "code" else None
+            if route:  # only a worker launched under a named routing profile records one
+                units[u["id"]]["worker"] = route_label(route)
         plans[pid] = {"workers_cap": plan["caps"]["workers"], "slots_in_use": slots_in_use(root, write, pid),
                       "units": units}
     return {"slots_in_use": slots_in_use(root, write), "project_limit": PROJECT_SLOTS, "plans": plans}
@@ -1056,6 +1076,8 @@ def run_status(args):
                 u["closure"].get("state"), u["tracker"].get("state", "-"), u["attempts"])
                   + (" preempted=%d" % u["preempted"] if u["preempted"] else "")
                   + (" pr=#%s" % u["pr"] if u["kind"] == "pr" and u.get("pr") is not None else ""))
+            if u.get("worker"):
+                print("    worker: %s" % u["worker"])
             for a in u["active"]:
                 print("    a%d/%s %s %s" % (a["attempt"], a["invocation"], a["state"],
                                    "job=%s" % a["job_id"] if a.get("job_id") else "pid=%s" % a.get("pid")))

@@ -152,14 +152,30 @@ def _outputs(root, wt, adir, unit, j, gaps):
 def _author(inv, gaps, uid):
     intent = gaps.obj(os.path.join(inv, "intent.json"), uid, "invocation intent", True)
     if not intent:
-        return None, None, None
+        return None, None, None, None
     argv = intent.get("argv") if isinstance(intent.get("argv"), list) else []
     fam = FAMILY.get(os.path.basename(argv[0])) if argv and isinstance(argv[0], str) else None
     model = None
     if "--model" in argv and argv.index("--model") + 1 < len(argv):
         model = _model(argv[argv.index("--model") + 1])
     backend = intent.get("backend") if intent.get("backend") in BACKENDS else None
-    return backend, fam, model
+    route = intent.get("route")  # set only when launched under a named routing profile
+    if isinstance(route, dict) and _route_ok(route):
+        fam = route["family"] if route.get("family") in ("openai", "google", "claude", "anthropic") else None
+        return backend, fam, route["model"], X.route_label(route)
+    return backend, fam, model, None
+
+
+PROFILE_MODEL_RE = re.compile(r"^(?:gpt-[0-9][a-z0-9.-]{0,40}|claude-[a-z0-9][a-z0-9.-]{0,40}|gemini-[a-z0-9][a-z0-9.-]{0,40}"
+                              r"|opus|sonnet|haiku|fable)$")
+PROFILE_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def _route_ok(route):
+    """A profile route in an intent: only enumerated harness and efforts and a model-id-shaped string pass."""
+    return (route.get("harness") in ("codex", "agy", "claude") and isinstance(route.get("model"), str)
+            and PROFILE_MODEL_RE.match(route["model"]) is not None
+            and (route.get("effort") is None or route.get("effort") in PROFILE_EFFORTS))
 
 
 def _reviews(adir, uid, gaps):
@@ -208,7 +224,7 @@ def _attempt(root, pid, u, n, repo, gaps, need_judgment=False):
     worker_routes = []
     for i in invs:
         kinds[i["kind"]] = kinds.get(i["kind"], 0) + 1
-        b, fam, model = _author(i["path"], gaps, uid)
+        b, fam, model, label = _author(i["path"], gaps, uid)
         if i["kind"] in ("author", "fixer") and u.get("author_role"):
             state = gaps.obj(os.path.join(i["path"], "profile_state.json"), uid, "worker route", True)
             route = profile_report.project(state)
@@ -219,8 +235,11 @@ def _attempt(root, pid, u, n, repo, gaps, need_judgment=False):
                 gaps.add(uid, "worker routing evidence unavailable")
         if b and b not in backends:
             backends.append(b)
-        if i["kind"] in ("author", "fixer") and {"family": fam, "model": model} not in models:
-            models.append({"family": fam, "model": model})
+        entry = {"family": fam, "model": model}
+        if label:
+            entry["route"] = label
+        if i["kind"] in ("author", "fixer") and entry not in models:
+            models.append(entry)
     ws = gaps.obj(os.path.join(adir, "workspace.json"), uid, "workspace") if u["kind"] == "code" else None
     wt = ws.get("worktree") if isinstance(ws, dict) and isinstance(ws.get("worktree"), str) and os.path.isdir(ws["worktree"]) else None
     j = gaps.obj(os.path.join(adir, "judgment.json"), uid, "judgment", need_judgment) or {}
@@ -608,7 +627,8 @@ def render(rep):
                 j = a["judgment"] or {}
                 out.append("- attempt a%d: backend %s, workers %s, base %s, candidate %s, judgment %s%s, test rc %s" % (
                     a["attempt"], "/".join(a["backends"]) or "-",
-                    ", ".join("%s %s" % (w["family"] or "?", w["model"] or "?") for w in a["workers"]) or "-",
+                    ", ".join(w["route"] if w.get("route") else "%s %s" % (w["family"] or "?", w["model"] or "?")
+                              for w in a["workers"]) or "-",
                     _short(a["base"]), _short(j.get("candidate")), _cell(j.get("status")),
                     " (orchestrator-resolved)" if j.get("orchestrator_resolved") else "", _cell(j.get("test_rc"))))
                 for row in a.get("routing", []):
