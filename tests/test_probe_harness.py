@@ -28,7 +28,7 @@ def _read(name):
 def models_record(state):
     """The models.json for a scenario state; dates are fixed so output is stable."""
     google = {"available": True, "plan": "gemini-9-argon-high", "code": "gemini-9-argon-high",
-              "review": "gemini-9-flash-high"}
+              "review": "gemini-9-hydrogen-high"}
     claude = dict(models.CLAUDE_ROLES)
     host = "claude"
     if state == "google-agy":
@@ -154,16 +154,16 @@ class AuthProbeGoogleHost(Case):
         self.assertEqual(len(agy_claude), 1, calls)
         self.assertEqual([self.h.model_of(c) for c in claude_cli], ["haiku"])
         self.assertEqual([self.h.model_of(c) for c in calls if c.startswith("agy ") and OPUS not in c],
-                         ["gemini-9-flash-high"])
+                         ["gemini-9-hydrogen-high"])
         self.assertEqual(ap["claude_via_agy"], {"status": "ok", "classification": None, "harness": "agy", "model": OPUS})
         self.assertEqual(ap["claude"], {"status": "ok", "classification": None, "api_key_source": "none",
                                         "harness": "claude", "model": "haiku"})
         self.assertEqual((ap["google"]["status"], ap["google"]["harness"], ap["google"]["model"]),
-                         ("ok", "agy", "gemini-9-flash-high"))
+                         ("ok", "agy", "gemini-9-hydrogen-high"))
         lines = out.splitlines()
         self.assertEqual(lines[-3:], ["auth claude via agy (%s): ok" % OPUS,
                                       "auth claude via claude CLI (haiku): ok",
-                                      "auth google via agy (gemini-9-flash-high): ok"])
+                                      "auth google via agy (gemini-9-hydrogen-high): ok"])
         self.assertTrue(lines[-4].startswith("wrote "))
 
     def test_agy_claude_auth_failure_is_failed_and_does_not_mask_the_cli(self):
@@ -227,7 +227,7 @@ class AuthProbeMatchesBase(Case):
         calls = self.auth_calls()
         claude_models = {self.h.model_of(c) for c in calls if c.startswith("claude ")}
         self.assertEqual(claude_models, {"haiku"})
-        self.assertEqual({self.h.model_of(c) for c in calls if c.startswith("agy ")}, {"gemini-9-flash-high"})
+        self.assertEqual({self.h.model_of(c) for c in calls if c.startswith("agy ")}, {"gemini-9-hydrogen-high"})
         self.assertIn("claude: stdin=", out)
 
     def test_probe_transport_old_states_keep_the_base_argv(self):

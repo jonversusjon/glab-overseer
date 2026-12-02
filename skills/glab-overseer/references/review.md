@@ -4,7 +4,7 @@ A review is bound to one judged candidate head. Reviews and tests run one at a t
 
 ## Roles
 
-The family that wrote the code does not review it. Claude host: a Google flash model reviews. Antigravity host: a Claude model reviews, and the model and harness are recorded per round in `round.json`.
+The family that wrote the code does not review it. Claude host: a Google hydrogen-high model reviews. Antigravity host: a Claude model reviews, and the model and harness are recorded per round in `round.json`.
 
 Antigravity reviewer order:
 

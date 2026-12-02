@@ -81,9 +81,9 @@ class ReportCase(TmpCase):
         wj(os.path.join(a, "integration.json"), {"integration_base": IBASE})
         r1 = os.path.join(a, "reviews", "r1")
         wj(os.path.join(r1, "round.json"), {
-            "round": 1, "candidate": self.cand, "reviewer_family": "google", "model": "gemini-3-flash-high",
+            "round": 1, "candidate": self.cand, "reviewer_family": "google", "model": "gemini-3-hydrogen-high",
             "state": "complete", "verdict": "FAIL", "same_family_fallback": True, "fallback_reason": TOKEN,
-            "calls": [{"family": "google", "model": "gemini-3-flash-high", "state": "failed"},
+            "calls": [{"family": "google", "model": "gemini-3-hydrogen-high", "state": "failed"},
                       {"family": "claude", "model": "haiku", "state": "ok"}]})
         wj(os.path.join(r1, "review.json"), {"verdict": "FAIL", "findings": [
             {"id": "f1", "severity": "blocking", "description": HOME}]})

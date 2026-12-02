@@ -211,6 +211,45 @@ def _survey(root):
     return s if isinstance(s, dict) else None
 
 
+# ---- named routing profile: the code role launches every author and fixer ---------------------
+
+def profile_route(root):
+    """The `code` role of the selected named routing profile, or None (the default path, and zf1-annot)."""
+    if profile.active_profile() is not None:
+        return None
+    sel = models.selection(root)
+    if sel is None:
+        return None
+    row = sel["table"]["roles"]["code"]
+    return {"profile": sel["name"], "role": "code", "harness": row["harness"], "model": row["model"],
+            "effort": row["effort"], "family": row["family"]}
+
+
+def git_common_dir(wt):
+    out = git(wt, "rev-parse", "--git-common-dir")["stdout"].strip()
+    return os.path.realpath(out if os.path.isabs(out) else os.path.join(wt, out))
+
+
+def _route_prepare(route, text, wt, inv, survey):
+    """(argv, stdin) for the profile's code harness: codex exec, agy -p or claude -p."""
+    h, model, effort = route["harness"], route["model"], route.get("effort")
+    if h == "codex":
+        p = adapters.prepare_codex("author", model, effort, text, wt, git_common_dir(wt), task_dir=inv)
+    elif h == "agy":
+        p = adapters.prepare("google" if model.startswith("gemini-") else "claude", "author", model, text, wt,
+                             task_dir=inv, survey=survey, harness="agy")
+    else:
+        p = adapters.prepare("claude", "author", model, text, wt, task_dir=inv, survey=survey, harness="claude",
+                             effort=effort)
+    return p["argv"], p["stdin"]
+
+
+def _route_launch_args(route):
+    """Environment extras (the login's CODEX_HOME for codex) and the intent field recording the route."""
+    extras = E.codex_extras() if route["harness"] == "codex" else {}
+    return extras or None, {"route": dict(route)}
+
+
 def dispatch_code(root, plan_id, unit, after_quota=False):
     """Fetch the target, create the attempt worktree and launch the author with the host's code model."""
     if profile.active_profile() == "zf1-annot":
@@ -218,14 +257,16 @@ def dispatch_code(root, plan_id, unit, after_quota=False):
         return profile_worker.dispatch_code(root, plan_id, unit, after_quota=after_quota)
     plan = approval.effective_plan(root, plan_id)
     uid = unit["id"]
-    cache = models.load_valid(root)
-    if cache is None:
-        raise WorkspaceError("models.json is missing or malformed; run `overseer.py models --host claude|google`")
-    family = cache["host"]
-    roles = models.roles_for(cache, family)
-    if roles is None:
-        raise WorkspaceError("the host family %s is unavailable in models.json; refresh it" % family)
-    model = roles["code"]
+    route = profile_route(root)
+    if route is None:
+        cache = models.load_valid(root)
+        if cache is None:
+            raise WorkspaceError("models.json is missing or malformed; run `overseer.py models --host claude|google`")
+        family = cache["host"]
+        roles = models.roles_for(cache, family)
+        if roles is None:
+            raise WorkspaceError("the host family %s is unavailable in models.json; refresh it" % family)
+        model = roles["code"]
     backend = slurm.choose_backend(root)
     if backend == "slurm":
         slurm.preflight(root, plan, unit)
@@ -254,11 +295,17 @@ def dispatch_code(root, plan_id, unit, after_quota=False):
     survey = _survey(root)
 
     def prepare(inv):
+        if route is not None:
+            return _route_prepare(route, task_text(unit), wt, inv, survey)
         p = adapters.prepare(family, "author", model, task_text(unit), wt, task_dir=inv, survey=survey)
         return p["argv"], p["stdin"]
+    extra = {}
+    if route is not None:
+        extras, intent = _route_launch_args(route)
+        extra = {"extras": extras, "extra_intent": intent}
     if backend == "slurm":
-        return slurm.launch(root, plan_id, uid, n, "author", None, wt, prepare=prepare)
-    return X.launch_invocation(root, plan_id, uid, n, "author", None, wt, prepare=prepare)
+        return slurm.launch(root, plan_id, uid, n, "author", None, wt, prepare=prepare, **extra)
+    return X.launch_invocation(root, plan_id, uid, n, "author", None, wt, prepare=prepare, **extra)
 
 
 MAX_FIX_PROMPT = 100000
@@ -285,10 +332,12 @@ def dispatch_fixer(root, plan_id, unit, prompt, after_quota=False):
     approval.require_approval(root, plan_id)
     plan = approval.effective_plan(root, plan_id)
     uid = unit["id"]
-    cache = models.load_valid(root)
-    roles = models.roles_for(cache, cache["host"]) if cache else None
-    if roles is None:
-        raise WorkspaceError("models.json is missing, malformed or lacks the host family; run `overseer.py models --host claude|google`")
+    route = profile_route(root)
+    if route is None:
+        cache = models.load_valid(root)
+        roles = models.roles_for(cache, cache["host"]) if cache else None
+        if roles is None:
+            raise WorkspaceError("models.json is missing, malformed or lacks the host family; run `overseer.py models --host claude|google`")
     st = approval.load_unit_state(root, plan_id, uid)
     n = st["counters"]["attempts"]
     if not X._int(n):
@@ -310,10 +359,16 @@ def dispatch_fixer(root, plan_id, unit, prompt, after_quota=False):
     text = fixer_text(unit, prompt)
 
     def prepare(inv):
+        if route is not None:
+            return _route_prepare(route, text, wt, inv, survey)
         p = adapters.prepare(cache["host"], "author", roles["code"], text, wt, task_dir=inv, survey=survey)
         return p["argv"], p["stdin"]
     launch = slurm.launch if backend == "slurm" else X.launch_invocation
-    return launch(root, plan_id, uid, n, "fixer", None, wt, prepare=prepare)
+    extra = {}
+    if route is not None:
+        extras, intent = _route_launch_args(route)
+        extra = {"extras": extras, "extra_intent": intent}
+    return launch(root, plan_id, uid, n, "fixer", None, wt, prepare=prepare, **extra)
 
 
 # ---- normalization -----------------------------------------------------------

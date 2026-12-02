@@ -13,7 +13,7 @@
   },
   "models": {
    "rc": 0,
-   "stdout": "host: claude (resolved 2026-11-20)\nclaude: plan=opus, code=sonnet, review=haiku\ngoogle: plan=gemini-9-argon-high, code=gemini-9-argon-high, review=gemini-9-flash-high\n"
+   "stdout": "host: claude (resolved 2026-11-20)\nclaude: plan=opus, code=sonnet, review=haiku\ngoogle: plan=gemini-9-argon-high, code=gemini-9-argon-high, review=gemini-9-hydrogen-high\n"
   },
   "rc": 0,
   "stdout": "slurm usable: False\ntools found: claude, agy, git\nwrote <ROOT>/.overseer/survey.json\n"

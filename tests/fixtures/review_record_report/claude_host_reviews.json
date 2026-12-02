@@ -4,7 +4,7 @@
   "dispositions": {},
   "findings": 0,
   "reviewer_family": "google",
-  "reviewer_model": "gemini-9-flash-high",
+  "reviewer_model": "gemini-9-hydrogen-high",
   "round": 1,
   "same_family_fallback": false,
   "state": "complete",

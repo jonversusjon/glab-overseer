@@ -131,7 +131,7 @@ def build_claude_host_fixture(case):
         with open(os.path.join(src, name), "rb") as f, open(os.path.join(dst, name), "wb") as g:
             g.write(f.read())
     rd = jload(os.path.join(src, "round.json"))
-    rd.update(round=2, same_family_fallback=True, fallback_reason="QUOTA from google gemini-9-flash-high via agy",
+    rd.update(round=2, same_family_fallback=True, fallback_reason="QUOTA from google gemini-9-hydrogen-high via agy",
               reviewer_family="claude", model="sonnet", harness="claude")
     rd["calls"] = [
         dict(rd["calls"][0], seq=1, purpose="primary", dir="c1", state="failed", classification="QUOTA"),

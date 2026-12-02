@@ -49,6 +49,12 @@ def worker_env(base=None, extras=None):
     return _abs_path_only({k: v for k, v in out.items() if not _match(k, WORKER_DENY)})
 
 
+def codex_extras(base=None):
+    """The login's CODEX_HOME (when set) as worker_env extras; never an API key."""
+    base = os.environ if base is None else base
+    return {k: base[k] for k in ("CODEX_HOME",) if k in base}
+
+
 def supervisor_env(base=None):
     base = os.environ if base is None else base
     return _abs_path_only({k: v for k, v in base.items() if not _match(k, LLM_DENY)})

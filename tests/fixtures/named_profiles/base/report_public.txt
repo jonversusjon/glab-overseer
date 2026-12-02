@@ -1,0 +1,5 @@
+{
+  "rc": 0,
+  "stderr": "",
+  "stdout": "wrote <TMP>/report-public/report.md and <TMP>/report-public/report.json (1 units, 1 incomplete items)\n"
+}

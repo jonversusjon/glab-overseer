@@ -80,7 +80,7 @@ The host family writes code; the other family reviews. The supervisor resolves n
 
 | | orchestrate | write code | review |
 |---|---|---|---|
-| Claude Code host | `opus` | `sonnet` | newest Google flash |
+| Claude Code host | `opus` | `sonnet` | newest Google hydrogen-high |
 | Antigravity host (Google) | newest Carbon-high (argon or pro if no Carbon) | newest Hydrogen-high (the plan model if no Hydrogen) | newest Claude Opus-high served through `agy -p` (Sonnet-high if no Opus) |
 
 Antigravity host choices. Plan is the newest `carbon-high` model, falling back to the newest argon or pro model. Code defaults to the newest `hydrogen-high` model, falling back to the plan model. Neon models are recognised but never chosen by default. Pick the code model with `overseer.py models --host google --google-code hydrogen|carbon|orchestrator`: `hydrogen` is the default, `carbon` uses the plan model, `orchestrator` uses the listed "Orchestrator (Carbon)" entry. The choice is stored in `.overseer/models.json` (`choices.google.google_code`) and `models` prints it as `(code: NAME)`. Changing it re-resolves; `--refresh` re-resolves anyway. An existing `models.json` from before these defaults keeps working until you run `models --refresh`.
@@ -88,6 +88,12 @@ Antigravity host choices. Plan is the newest `carbon-high` model, falling back t
 Reviewer order on the Antigravity host. The reviewer is still the Claude family. It runs first through `agy -p` with the newest Claude Opus-high (Sonnet-high if agy lists no Opus). On a confirmed QUOTA or AUTH failure of that call the supervisor retries once through `claude -p` with `haiku` and labels the round `cli_fallback`. If that also fails with QUOTA or AUTH, it retries once with the host family's small model and labels the round `same_family_fallback`. If agy lists no Claude model, `models` warns and the reviewer stays on `claude -p` with `haiku`, so a QUOTA or AUTH failure goes straight to the same-family fallback. Other failures (timeout, transient service) trigger no fallback; use `review U --retry`.
 
 On the Claude Code host the reviewer retries once with the host family's small model in a fresh session on a confirmed QUOTA or AUTH failure, labeled `same_family_fallback`. Authors never switch family. Say so in the report whenever any fallback occurred. The Claude Code host behaviour and the `zf1-annot` routing profile are unchanged by the Antigravity defaults. Host-specific: in Claude Code the supervisor runs `claude -p`; in Antigravity it runs `agy -p` (and `claude -p` only for the retry above). Both are launched headless by the supervisor, never by you.
+
+### Named routing profiles
+
+A named routing profile is opt-in per project and leaves the default path unchanged. It maps the roles orchestrate, code and review to a model, a harness (`codex`, `agy` or `claude`) and an effort. Select one with `overseer.py models --profile NAME` and clear it with `overseer.py models --clear-profile`. When the owner names a profile in chat, run the select command yourself. Selection is validated live, and again at `plan approve`. The approval covers the profile: selecting, clearing, switching or editing it afterwards makes `next` print a `stop` line, and the owner re-approves. A review model in the same family as the code model is refused unless the profile sets `allow_same_family_review`, and every display then carries a WARNING line.
+
+Under a profile the code role launches every author and fixer, and the host fallbacks are replaced by the profile's `review_fallback` chain. A QUOTA, AUTH or model-unavailable failure moves to the next entry in a fresh session with no owner stop, and each attempt is recorded per round. Shipped profile `astra-sol-neon`: orchestrate `gpt-6.2-astra` (high, codex, recorded and never launched by the supervisor), code `gpt-6.2-sol` (high, codex), review `gemini-4-neon-high` (agy), then fallbacks `claude-sonnet-5-5-high` (agy) and `claude-sonnet-5-5` (claude CLI, effort high). Full format and rules: `skills/glab-overseer/references/routing-profiles.md`.
 
 ## 6. UNCERTAIN work (D4)
 

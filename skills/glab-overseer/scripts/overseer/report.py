@@ -27,7 +27,7 @@ MODEL_RE = re.compile(
     r"|claude-(?:opus|sonnet)-[0-9]+(?:-[0-9]+){0,3}-" + _EFFORT +
     r"|gemini-[0-9]+(?:\.[0-9]+)*-[a-z]+-[a-z]+"
     r"|gemini-pro-orchestrator(?:-neon|-argon)?)$")
-HARNESS_LABEL = {"agy": "agy", "claude": "claude CLI"}
+HARNESS_LABEL = {"agy": "agy", "claude": "claude CLI", "codex": "codex"}
 GOOGLE_CODE = ("hydrogen", "carbon", "orchestrator")
 FAMILY = {"claude": "claude", "agy": "google", "google": "google"}
 BACKENDS = ("local", "slurm")
@@ -152,14 +152,56 @@ def _outputs(root, wt, adir, unit, j, gaps):
 def _author(inv, gaps, uid):
     intent = gaps.obj(os.path.join(inv, "intent.json"), uid, "invocation intent", True)
     if not intent:
-        return None, None, None
+        return None, None, None, None
     argv = intent.get("argv") if isinstance(intent.get("argv"), list) else []
     fam = FAMILY.get(os.path.basename(argv[0])) if argv and isinstance(argv[0], str) else None
     model = None
     if "--model" in argv and argv.index("--model") + 1 < len(argv):
         model = _model(argv[argv.index("--model") + 1])
     backend = intent.get("backend") if intent.get("backend") in BACKENDS else None
-    return backend, fam, model
+    route = intent.get("route")  # set only when launched under a named routing profile
+    if isinstance(route, dict) and _route_ok(route):
+        fam = route["family"] if route.get("family") in ("openai", "google", "claude", "anthropic") else None
+        return backend, fam, route["model"], X.route_label(route)
+    return backend, fam, model, None
+
+
+PROFILE_MODEL_RE = re.compile(r"^(?:gpt-[0-9][a-z0-9.-]{0,40}|claude-[a-z0-9][a-z0-9.-]{0,40}|gemini-[a-z0-9][a-z0-9.-]{0,40}"
+                              r"|opus|sonnet|haiku|fable)$")
+PROFILE_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def _route_ok(route):
+    """A profile route in an intent: only enumerated harness and efforts and a model-id-shaped string pass."""
+    return (route.get("harness") in ("codex", "agy", "claude") and isinstance(route.get("model"), str)
+            and PROFILE_MODEL_RE.match(route["model"]) is not None
+            and (route.get("effort") is None or route.get("effort") in PROFILE_EFFORTS))
+
+
+PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+PROFILE_LABELS = ("profile_primary", "profile_fallback_exhausted") + tuple("profile_fallback_%d" % n for n in range(1, 10))
+PROFILE_FAMILIES = ("openai", "google", "claude", "anthropic")
+
+
+def _profile_route(rd, calls):
+    """The named-profile route of a review round: the final reviewer's label and every attempt, allowlisted."""
+    name = rd.get("routing_profile")
+    if not (isinstance(name, str) and PROFILE_NAME_RE.match(name)):
+        return None
+    attempts = []
+    for c in calls:
+        if not isinstance(c.get("chain_index"), int) or isinstance(c.get("chain_index"), bool):
+            continue
+        attempts.append({
+            "chain_index": _int(c.get("chain_index")),
+            "family": c.get("family") if c.get("family") in PROFILE_FAMILIES else None,
+            "harness": c.get("harness") if c.get("harness") in HARNESS_LABEL else None,
+            "model": c.get("model") if isinstance(c.get("model"), str) and PROFILE_MODEL_RE.match(c["model"]) else None,
+            "effort": c.get("effort") if c.get("effort") in PROFILE_EFFORTS else None,
+            "classification": _word(c.get("classification"))})
+    label = rd.get("profile_label")
+    return {"profile": name, "label": label if label in PROFILE_LABELS else None,
+            "chain_index": _int(rd.get("chain_index")), "attempts": attempts}
 
 
 def _reviews(adir, uid, gaps):
@@ -192,6 +234,14 @@ def _reviews(adir, uid, gaps):
         if rd.get("host") == "google":  # only the google host serves a reviewer through a labelled harness
             rounds[-1]["reviewer_harness"] = last.get("harness") if last.get("harness") in HARNESS_LABEL else None
             rounds[-1]["cli_fallback"] = rd.get("cli_fallback") is True
+        route = _profile_route(rd, calls)
+        if route:  # a round run under a named routing profile: family, harness and model of the final reviewer
+            fam = last.get("family") if last.get("family") in PROFILE_FAMILIES else None
+            rounds[-1].update(profile_route=route, reviewer_family=fam,
+                              reviewer_harness=last.get("harness") if last.get("harness") in HARNESS_LABEL else None,
+                              reviewer_model=last.get("model") if isinstance(last.get("model"), str)
+                              and PROFILE_MODEL_RE.match(last["model"]) else None,
+                              cli_fallback=False)
         if rd.get("profile") == "zf1-annot":
             routes = [profile_report.project(call) for call in calls]
             rounds[-1]["routing"] = [row for row in routes if row is not None]
@@ -208,7 +258,7 @@ def _attempt(root, pid, u, n, repo, gaps, need_judgment=False):
     worker_routes = []
     for i in invs:
         kinds[i["kind"]] = kinds.get(i["kind"], 0) + 1
-        b, fam, model = _author(i["path"], gaps, uid)
+        b, fam, model, label = _author(i["path"], gaps, uid)
         if i["kind"] in ("author", "fixer") and u.get("author_role"):
             state = gaps.obj(os.path.join(i["path"], "profile_state.json"), uid, "worker route", True)
             route = profile_report.project(state)
@@ -219,8 +269,11 @@ def _attempt(root, pid, u, n, repo, gaps, need_judgment=False):
                 gaps.add(uid, "worker routing evidence unavailable")
         if b and b not in backends:
             backends.append(b)
-        if i["kind"] in ("author", "fixer") and {"family": fam, "model": model} not in models:
-            models.append({"family": fam, "model": model})
+        entry = {"family": fam, "model": model}
+        if label:
+            entry["route"] = label
+        if i["kind"] in ("author", "fixer") and entry not in models:
+            models.append(entry)
     ws = gaps.obj(os.path.join(adir, "workspace.json"), uid, "workspace") if u["kind"] == "code" else None
     wt = ws.get("worktree") if isinstance(ws, dict) and isinstance(ws.get("worktree"), str) and os.path.isdir(ws["worktree"]) else None
     j = gaps.obj(os.path.join(adir, "judgment.json"), uid, "judgment", need_judgment) or {}
@@ -388,7 +441,23 @@ def public_report(root):
     code = _google_code(root)
     if code:
         rep["google_code"] = code
+    routing = _routing(root)
+    if routing:
+        rep["routing"] = routing
     return rep
+
+
+def _routing(root):
+    """The named routing profile in force: its table lines, or None for the default path (nothing is emitted)."""
+    try:
+        sel = approval._selection(root)
+    except approval.ApprovalError:
+        return None
+    if sel is None:
+        return None
+    from . import routing_profiles
+    return {"profile": sel["name"], "source": sel["source"], "table": sel["table"],
+            "lines": routing_profiles.selection_lines(sel)}
 
 
 # ---- private -----------------------------------------------------------------
@@ -547,6 +616,10 @@ def _cell(v):
     return re.sub(r"\s+", " ", str(v)).replace("|", "\\|") or "-"
 
 
+def _cell_line(text):
+    return re.sub(r"\s+", " ", str(text))
+
+
 def _short(sha):
     return sha[:12] if sha else "-"
 
@@ -555,6 +628,8 @@ def render(rep):
     out = ["# glab-overseer report (%s)" % ("public" if rep["public"] else "private"), ""]
     if rep.get("google_code"):
         out += ["Google code role: %s" % _cell(rep["google_code"]), ""]
+    if rep.get("routing"):
+        out += ["## Routing", ""] + ["    " + _cell_line(l) for l in rep["routing"]["lines"]] + [""]
     for p in rep["plans"]:
         if p.get("problem"):
             out += ["## Plan %s" % p["plan_id"], "", "%s; its units cannot be listed." % p["problem"], ""]
@@ -586,7 +661,8 @@ def render(rep):
                 j = a["judgment"] or {}
                 out.append("- attempt a%d: backend %s, workers %s, base %s, candidate %s, judgment %s%s, test rc %s" % (
                     a["attempt"], "/".join(a["backends"]) or "-",
-                    ", ".join("%s %s" % (w["family"] or "?", w["model"] or "?") for w in a["workers"]) or "-",
+                    ", ".join(w["route"] if w.get("route") else "%s %s" % (w["family"] or "?", w["model"] or "?")
+                              for w in a["workers"]) or "-",
                     _short(a["base"]), _short(j.get("candidate")), _cell(j.get("status")),
                     " (orchestrator-resolved)" if j.get("orchestrator_resolved") else "", _cell(j.get("test_rc"))))
                 for row in a.get("routing", []):
@@ -604,7 +680,13 @@ def render(rep):
                         _cell(r["round"]), _cell(r["reviewer_family"]), via, _cell(r["reviewer_model"]), _cell(r["verdict"]),
                         " (claude CLI retry)" if r.get("cli_fallback") else "",
                         " (same-family fallback)" if r["same_family_fallback"] else "", _cell(r["findings"]),
-                        json.dumps(r["dispositions"], sort_keys=True)))
+                        json.dumps(r["dispositions"], sort_keys=True))
+                        + (" [profile %s: %s]" % (r["profile_route"]["profile"], _cell(r["profile_route"]["label"]))
+                           if r.get("profile_route") else ""))
+                    for at in (r.get("profile_route") or {}).get("attempts", ()):
+                        out.append("    - attempt %s: %s via %s %s%s: %s" % (
+                            _cell(at["chain_index"]), _cell(at["family"]), _cell(at["harness"]), _cell(at["model"]),
+                            " [%s]" % at["effort"] if at["effort"] else "", _cell(at["classification"])))
                 if a["orchestrator_decision"]:
                     out.append("  - orchestrator decision recorded at the review cap")
             out.append("")

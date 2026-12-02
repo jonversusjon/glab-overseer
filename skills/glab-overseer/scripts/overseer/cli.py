@@ -79,6 +79,8 @@ def _approve(root, args):
     for t in res["titles"]:
         print("issue: %s" % t)
     print("issues: %d" % len(res["titles"]))
+    for line in res.get("routing_lines", ()):
+        print(line)
     print("digest: %s" % res["digest"])
     print("status: %s" % res["status"])
     return 0
@@ -177,6 +179,14 @@ def build_parser():
     return ap
 
 
+def _has_selection(args):
+    """True when models.json already holds a routing-profile selection (a malformed one counts: `models` reports it)."""
+    try:
+        return models.selection(paths.find_root(args.root)) is not None
+    except models.ModelError:
+        return True
+
+
 def main(argv=None):
     ap = build_parser()
     args, extra = ap.parse_known_args(argv)
@@ -194,7 +204,8 @@ def main(argv=None):
                 if (args.command in ("models", "survey", "probe-transport")
                         and getattr(args, "role", None) is not None):
                     ap.error("--role is only supported when a routing profile is active")
-                if args.command == "models" and not args.host:
+                if (args.command == "models" and not args.host and not args.profile
+                        and not args.clear_profile and not _has_selection(args)):
                     ap.error("the following arguments are required: --host")
             try:
                 return cmd["run"](args)

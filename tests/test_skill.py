@@ -11,12 +11,12 @@ from helpers import ENTRY, REPO, TmpCase
 from overseer import review as R
 
 SKILL_DIR = os.path.join(REPO, "skills", "glab-overseer")
-REFS = ("plan-format.md", "operating-loop.md", "backends.md", "review.md", "install.md")
+REFS = ("plan-format.md", "operating-loop.md", "backends.md", "review.md", "install.md", "routing-profiles.md")
 COMMANDS = ("survey probe-transport models slurm-handshake plan issues next dispatch wait judge review reproduce "
             "dispositions fix nonvacuous pr merge resolve abort status report unlock").split()
 LOOP = "next dispatch wait judge review reproduce dispositions fix nonvacuous pr merge resolve report".split()
 ACTIONS = "dispatch wait judge resolve retry review dispositions fix nonvacuous pr merge tracker stop".split()
-FOREIGN_FLAGS = {"--json-schema", "--sandbox", "--pty", "--squash", "--match-head-commit", "--force", "--ff-only", "--no-requeue"}
+FOREIGN_FLAGS = {"--json-schema", "--output-schema", "--skip-git-repo-check", "--no-daemon", "--bundled", "--model", "--add-dir", "--sandbox", "--pty", "--squash", "--match-head-commit", "--force", "--ff-only", "--no-requeue"}
 NESTED = ("plan", "issues")
 
 
@@ -85,6 +85,20 @@ class SkillTests(unittest.TestCase):
         rev = read("references", "review.md")
         for needle in ("agy -p", "claude -p", "haiku", "same_family_fallback", "--refresh"):
             self.assertIn(needle, rev, needle)
+
+    def test_models_section_documents_named_routing_profiles(self):
+        text = read("SKILL.md")
+        sec = text[text.index("## 5. Models"):text.index("## 6.")]
+        for needle in ("overseer.py models --profile NAME", "overseer.py models --clear-profile", "astra-sol-neon",
+                       "review_fallback", "allow_same_family_review", "references/routing-profiles.md"):
+            self.assertIn(needle, sec, needle)
+        ref = read("references", "routing-profiles.md")
+        for needle in ("claude: no live listing; alias/pattern check", "WARNING: same-family review (<family>) allowed by profile <name>",
+                       "profile_fallback_exhausted", "profile_fallback_<n>", "~/.codex/skills/glab-overseer", "zf1-annot",
+                       "gpt-6.2-sol", "gemini-4-neon-high", "claude-sonnet-5-5-high", "recorded, not launched"):
+            self.assertIn(needle, ref, needle)
+        with open(os.path.join(REPO, "README.md"), encoding="utf-8") as f:
+            self.assertIn("skills/glab-overseer/references/routing-profiles.md", f.read())
 
     def test_slurm_docs_state_partitions_limits_and_preemption(self):
         skill, backends, plan = read("SKILL.md"), read("references", "backends.md"), read("references", "plan-format.md")
