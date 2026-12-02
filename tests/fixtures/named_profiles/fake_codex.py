@@ -2,9 +2,10 @@
 
 State lives in the directory named by FAKE_CODEX_STATE (baked into the wrapper script that tests/helpers.py
 writes, because worker environments are allowlisted):
-  mode        ok | quota | auth | noop | loggedout (default ok)
+  mode        ok | quota | auth | noop | review_pass | review_fail | loggedout (default ok)
   calls.jsonl one JSON line per invocation: args, stdin, cwd, env names, HOME and CODEX_HOME
   catalog.json  the bundled-model catalog `debug models --bundled` prints
+  help.txt      what `exec --help` prints
 """
 import json
 import os
@@ -50,6 +51,10 @@ if args == ["debug", "models", "--bundled"]:
     with open(os.path.join(state, "catalog.json"), encoding="utf-8") as f:
         sys.stdout.write(f.read())
     sys.exit(0)
+if args[:2] == ["exec", "--help"]:
+    with open(os.path.join(state, "help.txt"), encoding="utf-8") as f:
+        sys.stdout.write(f.read())
+    sys.exit(0)
 if "exec" not in args:
     print("unexpected codex invocation: %s" % args, file=sys.stderr)
     sys.exit(64)
@@ -64,6 +69,13 @@ if mode in ("quota", "auth"):
     emit({"type": "error", "message": msg})
     emit({"type": "turn.failed", "error": {"message": msg}})
     sys.exit(1)
+if mode in ("review_pass", "review_fail"):
+    review = ({"verdict": "PASS", "findings": []} if mode == "review_pass" else
+              {"verdict": "FAIL", "findings": [{"id": "f1", "severity": "blocking", "claim": "c", "file": "src/alpha.py",
+                                                "line": 1, "description": "d", "reproduction": ""}]})
+    emit({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": json.dumps(review)}})
+    emit({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
+    sys.exit(0)
 if mode != "noop":
     os.makedirs(os.path.join(cwd, "src"), exist_ok=True)
     with open(os.path.join(cwd, "src", "alpha.py"), "w", encoding="utf-8") as f:

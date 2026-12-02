@@ -27,7 +27,7 @@ MODEL_RE = re.compile(
     r"|claude-(?:opus|sonnet)-[0-9]+(?:-[0-9]+){0,3}-" + _EFFORT +
     r"|gemini-[0-9]+(?:\.[0-9]+)*-[a-z]+-[a-z]+"
     r"|gemini-pro-orchestrator(?:-neon|-argon)?)$")
-HARNESS_LABEL = {"agy": "agy", "claude": "claude CLI"}
+HARNESS_LABEL = {"agy": "agy", "claude": "claude CLI", "codex": "codex"}
 GOOGLE_CODE = ("hydrogen", "carbon", "orchestrator")
 FAMILY = {"claude": "claude", "agy": "google", "google": "google"}
 BACKENDS = ("local", "slurm")
@@ -178,6 +178,32 @@ def _route_ok(route):
             and (route.get("effort") is None or route.get("effort") in PROFILE_EFFORTS))
 
 
+PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+PROFILE_LABELS = ("profile_primary", "profile_fallback_exhausted") + tuple("profile_fallback_%d" % n for n in range(1, 10))
+PROFILE_FAMILIES = ("openai", "google", "claude", "anthropic")
+
+
+def _profile_route(rd, calls):
+    """The named-profile route of a review round: the final reviewer's label and every attempt, allowlisted."""
+    name = rd.get("routing_profile")
+    if not (isinstance(name, str) and PROFILE_NAME_RE.match(name)):
+        return None
+    attempts = []
+    for c in calls:
+        if not isinstance(c.get("chain_index"), int) or isinstance(c.get("chain_index"), bool):
+            continue
+        attempts.append({
+            "chain_index": _int(c.get("chain_index")),
+            "family": c.get("family") if c.get("family") in PROFILE_FAMILIES else None,
+            "harness": c.get("harness") if c.get("harness") in HARNESS_LABEL else None,
+            "model": c.get("model") if isinstance(c.get("model"), str) and PROFILE_MODEL_RE.match(c["model"]) else None,
+            "effort": c.get("effort") if c.get("effort") in PROFILE_EFFORTS else None,
+            "classification": _word(c.get("classification"))})
+    label = rd.get("profile_label")
+    return {"profile": name, "label": label if label in PROFILE_LABELS else None,
+            "chain_index": _int(rd.get("chain_index")), "attempts": attempts}
+
+
 def _reviews(adir, uid, gaps):
     rounds = []
     base = os.path.join(adir, "reviews")
@@ -208,6 +234,14 @@ def _reviews(adir, uid, gaps):
         if rd.get("host") == "google":  # only the google host serves a reviewer through a labelled harness
             rounds[-1]["reviewer_harness"] = last.get("harness") if last.get("harness") in HARNESS_LABEL else None
             rounds[-1]["cli_fallback"] = rd.get("cli_fallback") is True
+        route = _profile_route(rd, calls)
+        if route:  # a round run under a named routing profile: family, harness and model of the final reviewer
+            fam = last.get("family") if last.get("family") in PROFILE_FAMILIES else None
+            rounds[-1].update(profile_route=route, reviewer_family=fam,
+                              reviewer_harness=last.get("harness") if last.get("harness") in HARNESS_LABEL else None,
+                              reviewer_model=last.get("model") if isinstance(last.get("model"), str)
+                              and PROFILE_MODEL_RE.match(last["model"]) else None,
+                              cli_fallback=False)
         if rd.get("profile") == "zf1-annot":
             routes = [profile_report.project(call) for call in calls]
             rounds[-1]["routing"] = [row for row in routes if row is not None]
@@ -646,7 +680,13 @@ def render(rep):
                         _cell(r["round"]), _cell(r["reviewer_family"]), via, _cell(r["reviewer_model"]), _cell(r["verdict"]),
                         " (claude CLI retry)" if r.get("cli_fallback") else "",
                         " (same-family fallback)" if r["same_family_fallback"] else "", _cell(r["findings"]),
-                        json.dumps(r["dispositions"], sort_keys=True)))
+                        json.dumps(r["dispositions"], sort_keys=True))
+                        + (" [profile %s: %s]" % (r["profile_route"]["profile"], _cell(r["profile_route"]["label"]))
+                           if r.get("profile_route") else ""))
+                    for at in (r.get("profile_route") or {}).get("attempts", ()):
+                        out.append("    - attempt %s: %s via %s %s%s: %s" % (
+                            _cell(at["chain_index"]), _cell(at["family"]), _cell(at["harness"]), _cell(at["model"]),
+                            " [%s]" % at["effort"] if at["effort"] else "", _cell(at["classification"])))
                 if a["orchestrator_decision"]:
                     out.append("  - orchestrator decision recorded at the review cap")
             out.append("")

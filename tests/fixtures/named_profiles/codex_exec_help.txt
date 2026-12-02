@@ -1,4 +1,16 @@
 $ codex exec --help
+Run Codex non-interactively
+
+Usage: codex exec [OPTIONS] [PROMPT]
+       codex exec [OPTIONS] <COMMAND> [ARGS]
+
+Arguments:
+  [PROMPT]
+          Initial instructions for the agent. If not provided as an argument (or if `-` is used),
+          instructions are read from stdin. If stdin is piped and a prompt is also provided, stdin
+          is appended as a `<stdin>` block
+
+Options:
   -c, --config <key=value>
           Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`.
           Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed

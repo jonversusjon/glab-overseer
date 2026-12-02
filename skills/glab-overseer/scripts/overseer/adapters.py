@@ -266,36 +266,65 @@ def build_argv(family, model, prompt=None, schema=None, harness=None, effort=Non
     raise ValueError("unknown family %r" % (family,))
 
 
-def build_codex_argv(model, effort, worktree, git_common_dir):
+def build_codex_argv(model, effort, worktree, git_common_dir, sandbox="workspace-write"):
     """`codex exec` for an author or fixer; the prompt arrives on stdin (the trailing `-`).
 
-    `-a never` is a top-level codex flag and goes before `exec`. The sandbox is workspace-write on the
-    worktree; its git metadata lives in the project's .git, outside the worktree, so that directory is
-    added as writable (a commit needs it). Flags verified against `codex exec --help` of codex-cli 0.172.0
+    `-a never` is a top-level codex flag and goes before `exec`. The author sandbox is workspace-write on
+    the worktree; its git metadata lives in the project's .git, outside the worktree, so that directory is
+    added as writable (a commit needs it). A reviewer runs `read-only` in an empty scratch directory and
+    needs no extra directory. Flags verified against `codex exec --help` of codex-cli 0.172.0
     (tests/fixtures/named_profiles/codex_exec_help.txt)."""
-    for what, v in (("model", model), ("effort", effort), ("worktree", worktree), ("git common dir", git_common_dir)):
+    if sandbox not in ("workspace-write", "read-only"):
+        raise ValueError("codex sandbox must be workspace-write or read-only")
+    for what, v in (("model", model), ("effort", effort), ("worktree", worktree)):
         if not isinstance(v, str) or not v:
             raise ValueError("a %s is required for a codex invocation" % what)
+    if sandbox == "workspace-write" and not (isinstance(git_common_dir, str) and git_common_dir):
+        raise ValueError("a git common dir is required for a codex author invocation")
     if effort not in CODEX_EFFORTS:
         raise ValueError("unknown codex effort %r" % (effort,))
-    return ["codex", "-a", "never", "exec", "--json", "--skip-git-repo-check", "--model", model,
-            "-c", 'model_reasoning_effort="%s"' % effort, "--sandbox", "workspace-write",
-            "--add-dir", git_common_dir, "-C", worktree, "-"]
+    argv = ["codex", "-a", "never", "exec", "--json", "--skip-git-repo-check", "--model", model,
+            "-c", 'model_reasoning_effort="%s"' % effort, "--sandbox", sandbox]
+    if sandbox == "workspace-write":
+        argv += ["--add-dir", git_common_dir]
+    return argv + ["-C", worktree, "-"]
 
 
-def prepare_codex(role, model, effort, task_text, cwd, git_common_dir, task_dir=None):
-    """Write `<task_dir>/task.md` and return the codex invocation (prompt pointer on stdin)."""
-    if role != "author":
-        raise ValueError("the codex harness runs authors and fixers only")
+def prepare_codex(role, model, effort, task_text, cwd, git_common_dir, task_dir=None, schema=None):
+    """Write `<task_dir>/task.md` and return the codex invocation (prompt pointer on stdin).
+
+    role `author` (workspace-write, git dir added) or `reviewer` (read-only; `schema` goes in the prompt,
+    since `codex exec` has no inline schema flag)."""
+    if role not in ("author", "reviewer"):
+        raise ValueError("role must be author or reviewer")
     if not os.path.isdir(cwd):
         raise ValueError("working directory %r does not exist" % (cwd,))
+    text = task_text
+    if role == "reviewer" and schema is not None:
+        text += "\n\nReply with one JSON object matching this JSON schema:\n" + schema_arg(schema)
     prompt_file = _task_path(cwd, task_dir)
-    argv = build_codex_argv(model, effort, cwd, git_common_dir)
+    argv = build_codex_argv(model, effort, cwd, git_common_dir,
+                            sandbox="workspace-write" if role == "author" else "read-only")
     os.makedirs(os.path.dirname(prompt_file), exist_ok=True)
     with open(prompt_file, "x", encoding="utf-8") as f:
-        f.write(task_text)
+        f.write(text)
     return {"argv": argv, "stdin": pointer(prompt_file), "transport": "stdin", "prompt_file": prompt_file,
             "schema_flag": False, "cwd": cwd}
+
+
+# Profile-only: a reviewer whose model is not offered to the account. The shared signatures call some of
+# these CONFIG and others UNKNOWN; under a routing profile every one of them advances the review chain.
+MODEL_UNAVAILABLE = re.compile(
+    r"may not exist or you may not have access|"
+    r"model\b[^\n]{0,80}\b(not (found|offered|available|accessible|supported)|unavailable|does not exist|"
+    r"is invalid|invalid|unsupported|unknown|no access)\b|"
+    r"\b(unknown|invalid|unsupported|unrecognized|unavailable) model\b|"
+    r"\bno access to (the )?model\b", re.I)
+
+
+def model_unavailable(stdout, stderr):
+    """True when the output says the requested model is not offered, not found or not accessible."""
+    return MODEL_UNAVAILABLE.search("%s\n%s" % (stdout or "", stderr or "")) is not None
 
 
 def _probe_flag(survey, family, key, harness=None):
@@ -375,18 +404,19 @@ def prepare(family, role, model, task_text, cwd, task_dir=None, survey=None, sch
 PROBE_SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
 
 
-def _call(family, inv, env, timeout):
+def _call(family, inv, env, timeout, harness=None):
     r = E.run_tool(inv["argv"], env, timeout, cwd=inv["cwd"], stdin=inv["stdin"])
     if r["timed_out"]:
         return "unknown", None
-    return None, parse_result(family, r["rc"], r["stdout"], r["stderr"])
+    return None, parse_result(family, r["rc"], r["stdout"], r["stderr"], harness=harness)
 
 
-def probe_transport(family, cwd, env, model=None, timeout=180):
+def probe_transport(family, cwd, env, model=None, timeout=180, harness=None):
     """One real call for stdin and one for --json-schema. Values: True, False, "unknown",
-    or "unsupported" (agy has no stdin transport, so that call is not made)."""
+    or "unsupported" (agy has no stdin transport, so that call is not made). `harness` (named routing
+    profiles only) names the CLI when it is not the family's own, e.g. a Claude model served through agy."""
     out = {}
-    if family == "claude":
+    if family == "claude" and harness in (None, "claude"):
         inv = prepare(family, "author", model, "Reply with exactly the text PROBE-OK and nothing else.",
                       cwd, transport="stdin")
         state, res = _call(family, inv, env, timeout)
@@ -395,8 +425,8 @@ def probe_transport(family, cwd, env, model=None, timeout=180):
         out["stdin"] = "unsupported"
     with tempfile.TemporaryDirectory(prefix="ovr-task-") as task_dir:
         inv = prepare(family, "reviewer", model, 'Set the field "answer" to the word ok.', cwd,
-                      task_dir=task_dir, schema=PROBE_SCHEMA, transport="file", schema_flag=True)
-        state, res = _call(family, inv, env, timeout)
+                      task_dir=task_dir, schema=PROBE_SCHEMA, transport="file", schema_flag=True, harness=harness)
+        state, res = _call(family, inv, env, timeout, harness)
     # The flag works when the CLI itself returns a schema-valid structured_output.
     # The value is not judged: measured models sometimes nest JSON text in it.
     out["schema"] = state or bool(res["ok"] and res["structured_native"]

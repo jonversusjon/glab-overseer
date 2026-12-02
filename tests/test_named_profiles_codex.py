@@ -116,8 +116,16 @@ class Argv(U5.unittest.TestCase):
             self.assertEqual(p["stdin"], "Read the file %s and follow it exactly." % os.path.join(td, "task.md"))
             self.assertEqual(open(p["prompt_file"]).read(), "do it")
             self.assertEqual((p["transport"], p["cwd"], os.listdir(wt)), ("stdin", wt, []))
+            rv = adapters.prepare_codex("reviewer", "gpt-6.2-astra", "high", "judge it", wt, None,
+                                        task_dir=os.path.join(d, "r"), schema={"type": "object"})
+            self.assertEqual(rv["argv"], ["codex", "-a", "never", "exec", "--json", "--skip-git-repo-check", "--model",
+                                          "gpt-6.2-astra", "-c", 'model_reasoning_effort="high"', "--sandbox",
+                                          "read-only", "-C", wt, "-"])
+            self.assertIn('{"type":"object"}', open(rv["prompt_file"]).read())
             with self.assertRaises(ValueError):
-                adapters.prepare_codex("reviewer", "m", "high", "t", wt, "/g", task_dir=os.path.join(d, "x"))
+                adapters.prepare_codex("planner", "m", "high", "t", wt, "/g", task_dir=os.path.join(d, "x"))
+            with self.assertRaises(ValueError):
+                adapters.prepare_codex("author", "m", "high", "t", wt, None, task_dir=os.path.join(d, "y"))
             with self.assertRaises(ValueError):
                 adapters.prepare_codex("author", "m", "high", "t", wt, "/g", task_dir=os.path.join(wt, "inside"))
 

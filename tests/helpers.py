@@ -134,6 +134,7 @@ def install_fake_codex(shims_dir, state_dir, mode="ok"):
     `state_dir` receives the mode file, the bundled catalog and (as the fake runs) calls.jsonl."""
     os.makedirs(state_dir, exist_ok=True)
     shutil.copy(os.path.join(NAMED_FIXTURES, "codex_models.json"), os.path.join(state_dir, "catalog.json"))
+    shutil.copy(os.path.join(NAMED_FIXTURES, "codex_exec_help.txt"), os.path.join(state_dir, "help.txt"))
     set_fake_codex_mode(state_dir, mode)
     path = os.path.join(shims_dir, "codex")
     with open(path, "w") as f:
