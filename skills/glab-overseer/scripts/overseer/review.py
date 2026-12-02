@@ -261,7 +261,8 @@ def _call(root, rdir, rd, wt, purpose, family, model, task, survey, timeout, sid
                                                                  "schema_flag": inv["schema_flag"], "cwd": scratch})
         call["argv"] = inv["argv"]
         _update_round(root, rdir, lambda r: r["calls"].append(dict(call)))
-        r = E.run_tool(inv["argv"], E.worker_env(), timeout, cwd=scratch, stdin=inv["stdin"])
+        renv = E.worker_env(extras=E.codex_extras()) if harness == "codex" else E.worker_env()
+        r = E.run_tool(inv["argv"], renv, timeout, cwd=scratch, stdin=inv["stdin"])
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     for name in ("stdout", "stderr"):

@@ -81,6 +81,29 @@ class Summary(unittest.TestCase):
                          ["auth a b: ok", "auth c d: no"])
 
 
+class JudgeOutcome(unittest.TestCase):
+    def test_done_only_when_rc_zero_and_parsed_done(self):
+        self.assertEqual(L.judge_outcome(0, '{"status": "DONE"}'), ("DONE", None))
+
+    def test_nonzero_rc_with_done_json_is_failed(self):
+        j, detail = L.judge_outcome(1, '{"status": "DONE"}')
+        self.assertEqual(j, "FAILED")
+        self.assertIn("rc=1", detail)
+
+    def test_unparseable_output_is_failed_with_excerpt(self):
+        j, detail = L.judge_outcome(0, "Traceback: boom")
+        self.assertEqual(j, "FAILED")
+        self.assertIn("boom", detail)
+
+    def test_other_parsed_status_is_kept_not_done(self):
+        self.assertEqual(L.judge_outcome(0, '{"status": "NEEDS_WORK"}')[0], "NEEDS_WORK")
+
+    def test_orchestrator_and_scripted_paths_use_only_the_parsed_judgment(self):
+        src = open(L.__file__).read()
+        self.assertNotIn("judgment_status(rj[1]) or", src)
+        self.assertNotIn('"DONE" if units', src)
+
+
 class DeadlineLogic(unittest.TestCase):
     def test_budget_is_min_of_cap_and_left(self):
         clk = FakeClock()

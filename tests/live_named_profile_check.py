@@ -252,6 +252,14 @@ def unit_records(scratch):
     return author, review
 
 
+def judge_outcome(rc, out):
+    """(judgment, detail): DONE only when `judge` exited 0 and printed JSON whose status is DONE."""
+    status = judgment_status(out)
+    if rc == 0 and status:
+        return status, None
+    return "FAILED", "judge rc=%s, parsed status %r, output: %s" % (rc, status, (out or "").strip()[-300:])
+
+
 def judgment_status(out):
     v = None
     try:
@@ -363,7 +371,7 @@ def drive_unit(c):
     if b is None:
         return
     rc, out, err = c.overseer(b, "judge", UNIT)
-    c.summary["judgment"] = judgment_status(out)
+    c.summary["judgment"], _detail = judge_outcome(rc, out)
     if not c.done("judge", c.summary["judgment"] == "DONE", "judgment is %s" % c.summary["judgment"]):
         return
     b = c.step("review")
@@ -440,23 +448,17 @@ def orchestrator_check(c, out):
             rc, o, e = runner.run(argv, scratch, b, stdin=orchestrator_prompt(OVERSEER, scratch))
             with open(os.path.join(base, "orchestrator.jsonl"), "w") as f:
                 f.write(o)
-            judgment = None
             rc2, jo, _ = runner.run([sys.executable, OVERSEER, "--root", scratch, "status", "--json"], scratch, 60)
             author, review = unit_records(scratch)
-            try:
-                units = json.loads(jo)["plans"][PLAN_ID]["units"][UNIT]
-                judgment = "DONE" if units["closure"].get("state") != "x" and author and review else None
-            except (ValueError, KeyError, TypeError):
-                units = {}
             rj = runner.run([sys.executable, OVERSEER, "--root", scratch, "judge", UNIT], scratch, 120)
-            judgment = judgment_status(rj[1]) or judgment
+            judgment, judge_detail = judge_outcome(rj[0], rj[1])
             ok = (judgment == "DONE" and author == EXPECTED_AUTHOR | {} and review and review.get("rounds")
                   and review.get("harness") == "agy" and review.get("model") == "gemini-4-neon-high"
                   and review.get("state") == "complete") if author else False
             err = " ".join(x for x in (e.strip()[-300:], _jsonl_errors(o)) if x)
             doc["attempts"].append({"settings": [s for s, _ in attempts[:n]], "args": args,
                                     "outcome": "worked" if ok else "blocked", "rc": rc, "judgment": judgment,
-                                    "error": None if ok else (err or "no completed review"),
+                                    "error": None if ok else (err or judge_detail or "no completed review"),
                                     "sandbox_error_seen": bool(ORCH_ERROR.search(err + o))})
             if ok:
                 doc.update(judgment=judgment, author=author, review=review, sandbox_settings=[s for s, _ in attempts[:n]])

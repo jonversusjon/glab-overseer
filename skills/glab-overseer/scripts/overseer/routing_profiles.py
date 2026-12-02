@@ -336,7 +336,7 @@ def listings(env, harnesses, runner=None, meta=None):
     `runner(argv, env, timeout)` returns run_tool's dict; inject a fake in tests. When `meta` is a dict it
     receives {harness: {'version', 'sha256'}} (sha256 of the raw listing; both None for claude)."""
     runner = runner or (lambda argv, e, t: E.run_tool(argv, e, t))
-    wenv = E.worker_env(env, extras={k: env[k] for k in ("CODEX_HOME",) if k in env})
+    wenv = E.worker_env(env, extras=E.codex_extras(env))
     out = {}
     want_meta = meta is not None  # versions cost extra tool calls: only when the caller asked
     meta = {} if meta is None else meta

@@ -246,9 +246,7 @@ def _route_prepare(route, text, wt, inv, survey):
 
 def _route_launch_args(route):
     """Environment extras (the login's CODEX_HOME for codex) and the intent field recording the route."""
-    extras = {}
-    if route["harness"] == "codex" and os.environ.get("CODEX_HOME"):
-        extras["CODEX_HOME"] = os.environ["CODEX_HOME"]
+    extras = E.codex_extras() if route["harness"] == "codex" else {}
     return extras or None, {"route": dict(route)}
 
 

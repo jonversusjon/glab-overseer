@@ -154,7 +154,7 @@ def profile_rows(sel):
 
 
 def _codex_login(base, timeout):
-    env = E.worker_env(base, extras={k: base[k] for k in ("CODEX_HOME",) if k in base})
+    env = E.worker_env(base, extras=E.codex_extras(base))
     r = E.run_tool(["codex", "--no-daemon", "login", "status"], env, timeout)
     out = "%s\n%s" % (r["stdout"], r["stderr"])
     return r["rc"] == 0 and CODEX_LOGIN_OK in [l.strip() for l in out.splitlines()]
@@ -169,7 +169,7 @@ def _profile_call(row, base, timeout):
                 tempfile.TemporaryDirectory(prefix="ovr-task-") as task_dir:
             inv = adapters.prepare_codex("reviewer", model, effort, "Reply with the single word ok.", cwd, None,
                                          task_dir=task_dir)
-            r = E.run_tool(inv["argv"], E.worker_env(base, extras={k: base[k] for k in ("CODEX_HOME",) if k in base}),
+            r = E.run_tool(inv["argv"], E.worker_env(base, extras=E.codex_extras(base)),
                            timeout, cwd=cwd, stdin=inv["stdin"])
         if r["timed_out"]:
             return {"status": UNKNOWN, "classification": UNKNOWN}

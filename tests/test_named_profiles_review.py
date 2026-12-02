@@ -222,6 +222,9 @@ class Route(Case):
         self.assertNotIn("--add-dir", call["args"])
         self.assertEqual(call["args"][call["args"].index("--model") + 1], "gpt-6.2-astra")
         self.assertNotIn(self.wt(), call["cwd"])
+        # F1: the login's CODEX_HOME reaches the reviewer child; no API key variable does
+        self.assertEqual(call["codex_home"], os.environ["CODEX_HOME"])
+        self.assertFalse([n for n in call["env_names"] if n.endswith("_API_KEY") or n.startswith("OPENAI_")])
 
 
 class Report(Case):
