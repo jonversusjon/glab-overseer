@@ -1,0 +1,5 @@
+{
+  "rc": 0,
+  "stderr": "",
+  "stdout": "plan: demo\ndigest: 0718b6d345d37206f111ae0036e5724558da696041c4d3d4a71e10b8d60e581e\napprover: me at <TIME>\napproval: valid\nunits: 1\nunit alpha [code] Add alpha\n  authorization: {\"plan_digest\": \"0718b6d345d37206f111ae0036e5724558da696041c4d3d4a71e10b8d60e581e\", \"state\": \"approved\"}\n  execution: {\"state\": \"pending\"}\n  evidence: {}\n  closure: {\"state\": \"open\"}\n  tracker: {\"issue\": null}\n  lineage: null\n  counters: {\"attempts\": 0, \"review_rounds\": 0}\n"
+}

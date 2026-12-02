@@ -1,0 +1,5 @@
+{
+  "rc": 0,
+  "stderr": "",
+  "stdout": "claude: stdin=True schema=True\ngoogle: stdin=unsupported schema=True\n"
+}

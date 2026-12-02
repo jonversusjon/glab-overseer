@@ -82,6 +82,81 @@ def save_unit_state(root, plan_id, unit_id, state):
     store.write_json_atomic(unit_state_path(root, plan_id, unit_id), state)
 
 
+# ---- named routing profile coverage ---------------------------------------
+
+ROUTING_KEYS = ("profile", "file_sha256", "table_digest", "allow_same_family_review")
+
+
+def _selection(root):
+    """The routing-profile selection in models.json (None: the default path). Not consulted under zf1-annot."""
+    if profile.active_profile() is not None:
+        return None
+    from . import models
+    try:
+        return models.selection(root)
+    except models.ModelError as e:
+        raise ApprovalError(str(e))
+
+
+def _live_sha(root, sel):
+    from . import routing_profiles as RP
+    try:
+        return RP.file_sha256(RP.selection_file(root, sel))
+    except OSError:
+        return None
+
+
+def approval_routing(root):
+    """The `routing` block to approve under, or None. A selected profile is re-validated live first."""
+    sel = _selection(root)
+    if sel is None:
+        return None
+    from . import routing_profiles as RP
+    try:
+        prof, _, _ = RP.load_validated(root, sel["name"])
+    except (RP.ProfileError, RP.ListingError) as e:
+        lines = e.errors if isinstance(e, RP.ProfileError) else [str(e)]
+        raise ApprovalError("routing profile %s no longer validates; refusing to approve:\n%s"
+                            % (sel["name"], "\n".join(lines)))
+    if RP.file_sha256(prof.path) != sel["file_sha256"] \
+            or RP.table_digest(RP.resolved_table(prof)) != sel["table_digest"]:
+        raise ApprovalError("routing profile %s changed since it was selected; re-run `models --profile %s`"
+                            % (sel["name"], sel["name"]))
+    return {"profile": sel["name"], "file_sha256": sel["file_sha256"], "table_digest": sel["table_digest"],
+            "allow_same_family_review": sel["allow_same_family_review"]}
+
+
+def check_routing(root, stored):
+    """Raise ApprovalError unless the approval's routing block matches the current selection and file bytes."""
+    if profile.active_profile() is not None:
+        return
+    cur = _selection(root)
+    if stored is None and cur is None:
+        return
+    if stored is None:
+        raise ApprovalError("routing profile %s was selected after this plan was approved; run "
+                            "`models --clear-profile` or re-run 'plan approve'" % cur["name"])
+    if not (isinstance(stored, dict) and all(k in stored for k in ROUTING_KEYS)):
+        raise ApprovalError("the stored approval has a malformed routing block; re-run 'plan approve'")
+    name = stored["profile"]
+    if cur is None:
+        raise ApprovalError("routing profile %s was selected when this plan was approved and is now cleared; "
+                            "run `models --profile %s` or re-run 'plan approve'" % (name, name))
+    if cur["name"] != name:
+        raise ApprovalError("routing profile changed from %s to %s since approval; run `models --profile %s` "
+                            "or re-run 'plan approve'" % (name, cur["name"], name))
+    live = _live_sha(root, cur)
+    if live is None:
+        raise ApprovalError("routing profile %s: its file %s is missing" % (name, cur["path"]))
+    if live != stored["file_sha256"] or cur["file_sha256"] != stored["file_sha256"]:
+        raise ApprovalError("routing profile %s: its file %s changed since approval; run `models --profile %s` "
+                            "or re-run 'plan approve'" % (name, cur["path"], name))
+    if (cur["table_digest"] != stored["table_digest"]
+            or cur["allow_same_family_review"] != stored["allow_same_family_review"]):
+        raise ApprovalError("routing profile %s: its resolved table changed since approval; re-run 'plan approve'"
+                            % name)
+
+
 # ---- approval -------------------------------------------------------------
 
 def _load_stored(root, plan_id):
@@ -101,11 +176,15 @@ def approve_plan(root, plan, approver):
         raise PlanInvalid(errors)
     norm = P.normalize_plan(plan)
     drafts = P.render_drafts(norm)
-    digest = P.approval_digest(norm, drafts)
+    routing = approval_routing(root)
+    digest = P.approval_digest(norm, drafts, routing)
     pid = norm["plan_id"]
     old_plan, old_issues, prev = _load_stored(root, pid)
     result = {"plan_id": pid, "digest": digest, "warnings": warnings,
               "titles": [drafts[u["id"]]["title"] for u in norm["units"]], "status": "approved"}
+    if routing is not None:
+        from . import routing_profiles as RP
+        result["routing_lines"] = RP.selection_lines(_selection(root))
 
     if prev and prev.get("digest") == digest and old_plan == norm \
             and (old_issues or {}).get("drafts") == drafts \
@@ -140,9 +219,11 @@ def approve_plan(root, plan, approver):
         st = load_unit_state(root, pid, u["id"])
         st["authorization"] = {"state": "approved", "plan_digest": digest}
         save_unit_state(root, pid, u["id"], st)
-    store.write_json_atomic(_p(root, pid, "approval.json"), {
-        "plan_id": pid, "approver": approver, "approved_at": store.utc_now(),
-        "digest": digest, "boundary": P.boundary(norm)})
+    record = {"plan_id": pid, "approver": approver, "approved_at": store.utc_now(),
+              "digest": digest, "boundary": P.boundary(norm)}
+    if routing is not None:
+        record["routing"] = routing
+    store.write_json_atomic(_p(root, pid, "approval.json"), record)
     store.append_event(root, "plan_approved", plan_id=pid, approver=approver,
                        digest=digest, status=result["status"])
     return result
@@ -190,12 +271,13 @@ def _verify_stored(root, plan_id):
     errors, _ = P.validate_plan(plan, require_binding=active is not None)
     if errors:
         raise ApprovalError("stored plan %s no longer validates: %s" % (plan_id, errors[0]))
-    if P.approval_digest(plan, issues.get("drafts")) != approval.get("digest"):
+    if P.approval_digest(plan, issues.get("drafts"), approval.get("routing")) != approval.get("digest"):
         raise ApprovalError("stored plan or issue drafts for %s no longer match the approval digest; "
                             "re-run 'plan approve'" % plan_id)
     if active is not None and approval.get("boundary") != P.boundary(plan):
         raise ApprovalError("stored approval boundary for %s does not match plan routing binding; "
                             "re-run 'plan approve'" % plan_id)
+    check_routing(root, approval.get("routing"))
     return _verified_plan(root, plan_id, plan, approval), approval
 
 
@@ -295,6 +377,7 @@ def effective_plan(root, plan_id):
     if "routing_profile" in plan or "routing_binding" in plan:
         eff, _ = _verify_stored(root, plan_id)
         return eff
+    check_routing(root, approval.get("routing"))
     return _verified_plan(root, plan_id, plan, approval)
 
 

@@ -1,0 +1,5 @@
+{
+  "rc": 0,
+  "stderr": "",
+  "stdout": "plan demo: slots 0/3 (project 0/12)\n  alpha (code) auth=approved exec=pending closure=open tracker=- attempts=0\n"
+}

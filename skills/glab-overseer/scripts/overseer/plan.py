@@ -562,7 +562,11 @@ def canonical_json(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
-def approval_digest(plan, drafts):
-    """SHA-256 over the normalized plan, the issue drafts and the boundary."""
+def approval_digest(plan, drafts, routing=None):
+    """SHA-256 over the normalized plan, the issue drafts and the boundary.
+
+    A named routing profile's block is covered when there is one; without it the value is the same as ever."""
     body = {"plan": plan, "drafts": drafts, "boundary": boundary(plan)}
+    if routing is not None:
+        body["routing"] = routing
     return hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()

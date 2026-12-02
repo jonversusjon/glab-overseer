@@ -1,0 +1,25 @@
+{
+  "approved_at": "<TIME>",
+  "approver": "me",
+  "boundary": {
+    "caps": {
+      "attempts": 2,
+      "review_rounds": 3,
+      "workers": 3
+    },
+    "repo": "lab-org/demo-repo",
+    "scope": [
+      "src/**",
+      "tests/**"
+    ],
+    "slurm": {
+      "account": "lab-account",
+      "mem": "4G",
+      "partition": "batch-cpu",
+      "time": "01:00:00"
+    },
+    "target_branch": "main"
+  },
+  "digest": "0718b6d345d37206f111ae0036e5724558da696041c4d3d4a71e10b8d60e581e",
+  "plan_id": "demo"
+}

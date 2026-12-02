@@ -388,7 +388,23 @@ def public_report(root):
     code = _google_code(root)
     if code:
         rep["google_code"] = code
+    routing = _routing(root)
+    if routing:
+        rep["routing"] = routing
     return rep
+
+
+def _routing(root):
+    """The named routing profile in force: its table lines, or None for the default path (nothing is emitted)."""
+    try:
+        sel = approval._selection(root)
+    except approval.ApprovalError:
+        return None
+    if sel is None:
+        return None
+    from . import routing_profiles
+    return {"profile": sel["name"], "source": sel["source"], "table": sel["table"],
+            "lines": routing_profiles.selection_lines(sel)}
 
 
 # ---- private -----------------------------------------------------------------
@@ -547,6 +563,10 @@ def _cell(v):
     return re.sub(r"\s+", " ", str(v)).replace("|", "\\|") or "-"
 
 
+def _cell_line(text):
+    return re.sub(r"\s+", " ", str(text))
+
+
 def _short(sha):
     return sha[:12] if sha else "-"
 
@@ -555,6 +575,8 @@ def render(rep):
     out = ["# glab-overseer report (%s)" % ("public" if rep["public"] else "private"), ""]
     if rep.get("google_code"):
         out += ["Google code role: %s" % _cell(rep["google_code"]), ""]
+    if rep.get("routing"):
+        out += ["## Routing", ""] + ["    " + _cell_line(l) for l in rep["routing"]["lines"]] + [""]
     for p in rep["plans"]:
         if p.get("problem"):
             out += ["## Plan %s" % p["plan_id"], "", "%s; its units cannot be listed." % p["problem"], ""]

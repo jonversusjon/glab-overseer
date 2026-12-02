@@ -1040,7 +1040,11 @@ def run_status(args):
             data = collect_status(root, True)
     except store.LockHeld:
         data = collect_status(root, False)
+    sel = _routing_selection(root)
     if args.as_json:
+        if sel is not None:
+            data["routing_profile"] = {"name": sel["name"], "source": sel["source"], "table": sel["table"],
+                                       "table_digest": sel["table_digest"], "lines": _routing_lines(sel)}
         print(json.dumps(data, indent=2, sort_keys=True))
         return 0
     for pid, p in data["plans"].items():
@@ -1055,6 +1059,21 @@ def run_status(args):
             for a in u["active"]:
                 print("    a%d/%s %s %s" % (a["attempt"], a["invocation"], a["state"],
                                    "job=%s" % a["job_id"] if a.get("job_id") else "pid=%s" % a.get("pid")))
+    if sel is not None:
+        print("\n".join(_routing_lines(sel)))
     return 0
+
+
+def _routing_selection(root):
+    """The named routing profile selected in models.json, or None (the default path; also under zf1-annot)."""
+    from . import models, profile
+    if profile.active_profile() is not None:
+        return None
+    return models.selection(root)
+
+
+def _routing_lines(sel):
+    from . import routing_profiles
+    return routing_profiles.selection_lines(sel)
 
 from . import slurm  # noqa: E402  registers the slurm hooks; slurm imports this module
