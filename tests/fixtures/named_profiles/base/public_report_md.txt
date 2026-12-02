@@ -1,0 +1,15 @@
+# glab-overseer report (public)
+
+Google code role: hydrogen
+
+## Plan demo
+
+| unit | kind | state | attempts | closure | tracker | PR | issue |
+|---|---|---|---|---|---|---|---|
+| alpha | code | pending | 0 | open | - | - | - |
+
+### alpha: Add alpha
+
+## Incomplete or uncertain items
+
+- alpha: state pending

@@ -1,0 +1,5 @@
+{
+  "rc": 0,
+  "stderr": "",
+  "stdout": "{\n  \"plans\": {\n    \"demo\": {\n      \"slots_in_use\": 0,\n      \"units\": {\n        \"alpha\": {\n          \"active\": [],\n          \"attempts\": 0,\n          \"authorization\": {\n            \"plan_digest\": \"0718b6d345d37206f111ae0036e5724558da696041c4d3d4a71e10b8d60e581e\",\n            \"state\": \"approved\"\n          },\n          \"closure\": {\n            \"state\": \"open\"\n          },\n          \"evidence\": {},\n          \"execution\": {\n            \"state\": \"pending\"\n          },\n          \"kind\": \"code\",\n          \"preempted\": 0,\n          \"tracker\": {\n            \"issue\": null\n          }\n        }\n      },\n      \"workers_cap\": 3\n    }\n  },\n  \"project_limit\": 12,\n  \"slots_in_use\": 0\n}\n"
+}

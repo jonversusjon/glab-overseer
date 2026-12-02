@@ -1,0 +1,34 @@
+{
+  "google_code": "hydrogen",
+  "incomplete": [
+    {
+      "item": "state pending",
+      "unit": "alpha"
+    }
+  ],
+  "plans": [
+    {
+      "plan_id": "demo",
+      "units": [
+        {
+          "attempts": [],
+          "attempts_used": 0,
+          "facets": {
+            "authorization": "approved",
+            "closure": "open",
+            "execution": "pending",
+            "tracker": null
+          },
+          "id": "alpha",
+          "issue": null,
+          "kind": "code",
+          "merge": null,
+          "pr": null,
+          "state": "pending",
+          "title": "Add alpha"
+        }
+      ]
+    }
+  ],
+  "public": true
+}

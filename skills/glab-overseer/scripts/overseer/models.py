@@ -223,6 +223,11 @@ def resolve(root, host, refresh=False, base=None, today=None, google_code=None):
         raise ModelError("--google-code must be one of %s" % ", ".join(GOOGLE_CODE_CHOICES))
     warnings = []
     cache = read_cache(root)
+    selected = None
+    if isinstance(cache, dict) and "routing_profile" in cache:  # a routing-profile selection is kept, never judged here
+        cache = dict(cache)
+        selected = cache.pop("routing_profile")
+        cache = cache or None
     if cache is not None and not _valid_cache(cache):
         warnings.append("ignoring malformed models.json")
         cache = None
@@ -245,11 +250,72 @@ def resolve(root, host, refresh=False, base=None, today=None, google_code=None):
     choices = {"claude": claude, "google": google}
     day = (today or datetime.datetime.now(datetime.timezone.utc).date()).isoformat()
     record = {"date": day, "host": host, "raw": raw, "choices": choices}
+    if selected is not None:
+        record["routing_profile"] = selected
     # Event first: the record is the cache, so a crash between the two writes must leave
     # the record missing (retry rewrites it) rather than the event missing (retry would hit the cache).
     store.append_event(root, "models-resolved", host=host, choices=choices)
     store.write_json_atomic(os.path.join(paths.state_dir(root), "models.json"), record)
     return record, warnings
+
+
+# ---- named routing profile selection (the `routing_profile` key of models.json) ----------------
+
+SELECTION_KEYS = ("name", "source", "path", "file_sha256", "table", "table_digest",
+                  "allow_same_family_review", "validated_at", "listings")
+
+
+def selection(root):
+    """The stored routing-profile selection, or None when the project uses the default path.
+
+    A models.json without the key is not read any further than before; a malformed selection raises."""
+    rec = read_cache(root)
+    if not isinstance(rec, dict) or "routing_profile" not in rec:
+        return None
+    sel = rec["routing_profile"]
+    if not (isinstance(sel, dict) and all(k in sel for k in SELECTION_KEYS)
+            and sel["source"] in ("shipped", "project") and isinstance(sel["name"], str)
+            and isinstance(sel["table"], dict) and isinstance(sel["file_sha256"], str)
+            and isinstance(sel["table_digest"], str)):
+        raise ModelError("models.json has a malformed routing_profile; run `models --clear-profile`")
+    return sel
+
+
+def _write_record(root, rec):
+    path = os.path.join(paths.state_dir(root), "models.json")
+    if rec:
+        store.write_json_atomic(path, rec)
+    elif os.path.exists(path):
+        os.unlink(path)
+
+
+def select_profile(root, name, base=None, runner=None):
+    """Validate profile `name` live and store it in models.json. Returns (selection, display lines).
+
+    Raises routing_profiles.ProfileError / ListingError; on any error nothing is written."""
+    from . import routing_profiles as RP
+    prof, _, meta = RP.load_validated(root, name, base, runner)
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sel = RP.selection_record(prof, meta, now)
+    cur = read_cache(root)
+    rec = dict(cur) if isinstance(cur, dict) else {}
+    rec["routing_profile"] = sel
+    paths.ensure_state_dir(root)
+    store.append_event(root, "routing-profile-selected", profile=sel["name"], source=sel["source"],
+                       file_sha256=sel["file_sha256"], table_digest=sel["table_digest"])
+    _write_record(root, rec)
+    return sel, RP.selection_lines(sel)
+
+
+def clear_profile(root):
+    """Remove the selection; resolution is the default path again. A file left with nothing else is removed."""
+    cur = read_cache(root)
+    if isinstance(cur, dict) and "routing_profile" in cur:
+        rec = dict(cur)
+        gone = rec.pop("routing_profile")
+        store.append_event(root, "routing-profile-cleared",
+                           profile=gone.get("name") if isinstance(gone, dict) else None)
+        _write_record(root, rec)
 
 
 def configure(p):
@@ -261,17 +327,71 @@ def configure(p):
     p.add_argument("--google-code", default=None, choices=list(GOOGLE_CODE_CHOICES),
                    help="google code model: hydrogen (default), carbon (the plan model) or orchestrator; "
                         "only with --host google")
+    p.add_argument("--profile", default=None, metavar="NAME",
+                   help="select the named routing profile (validated live; recorded in models.json)")
+    p.add_argument("--clear-profile", action="store_true", help="remove the routing profile selection")
+
+
+def _run_named(root, args):
+    """`--profile NAME` / `--clear-profile`, then `--host` when also given."""
+    from . import routing_profiles as RP
+    pname, clear = getattr(args, "profile", None), getattr(args, "clear_profile", False)
+    if pname and clear:
+        raise ModelError("--profile and --clear-profile cannot be used together")
+    if getattr(args, "role", None) is not None or getattr(args, "google_code", None) is not None:
+        raise ModelError("--role and --google-code do not apply to named routing profiles")
+    with store.ProjectLock(root, "models"):
+        if clear:
+            clear_profile(root)
+            print("routing profile: default")
+            return 0
+        try:
+            _, lines = select_profile(root, pname)
+        except (RP.ProfileError, RP.ListingError) as e:
+            for line in (e.errors if isinstance(e, RP.ProfileError) else ["error: %s" % e]):
+                sys.stderr.write(line + "\n")
+            return 2
+    if args.host:
+        rc = _run_default(root, args)
+        if rc:
+            return rc
+    print("\n".join(lines))
+    return 0
+
+
+def _show_selection(root, args):
+    """`models` with a selection and no --host: the table, and the host lines only if a host is recorded."""
+    from . import routing_profiles as RP
+    print("\n".join(RP.selection_lines(selection(root))))
+    rec = load_valid(root)
+    if rec is not None:
+        _print_record(rec)
+    return 0
 
 
 def run(args):
     root = paths.find_root(args.root)
     role = getattr(args, "role", None)
     gcode = getattr(args, "google_code", None)
+    if not profile.active_profile():
+        if getattr(args, "profile", None) or getattr(args, "clear_profile", False):
+            return _run_named(root, args)
+        if not args.host and selection(root) is not None:
+            return _show_selection(root, args)
+    elif getattr(args, "profile", None) or getattr(args, "clear_profile", False):
+        raise ModelError("named routing profiles are separate from the zf1-annot profile; "
+                         "drop --routing-profile to use them")
     if profile.active_profile():
         if gcode is not None:
             raise ModelError("--google-code is not supported with a routing profile")
         with store.ProjectLock(root, "models"):
             return profile_probes.run_models(root, role, host=args.host)
+    return _run_default(root, args)
+
+
+def _run_default(root, args):
+    role = getattr(args, "role", None)
+    gcode = getattr(args, "google_code", None)
     if role is not None:
         raise ModelError("--role is only supported when a routing profile is active")
     if not args.host:
@@ -282,6 +402,11 @@ def run(args):
         rec, warnings = resolve(root, args.host, args.refresh, google_code=gcode)
     for w in warnings:
         sys.stderr.write("warning: %s\n" % w)
+    _print_record(rec)
+    return 0
+
+
+def _print_record(rec):
     print("host: %s (resolved %s)" % (rec["host"], rec["date"]))
     for fam in FAMILIES:
         roles = roles_for(rec, fam)
@@ -295,4 +420,3 @@ def run(args):
                 elif fam == "claude" and roles.get("review_harness") == "agy":
                     line += " (review via agy; claude CLI retry: %s)" % roles["review_cli"]
             print(line)
-    return 0

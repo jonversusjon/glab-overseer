@@ -64,12 +64,12 @@ def _slurm(found, env, base, timeout):
     return info
 
 
-def _run_auth(family, harness, model, base, timeout):
+def _run_auth(family, harness, model, base, timeout, effort=None):
     """One real call: the family's review model through the given harness."""
     with tempfile.TemporaryDirectory(prefix="ovr-probe-") as cwd, \
             tempfile.TemporaryDirectory(prefix="ovr-task-") as task_dir:
         inv = adapters.prepare(family, "author", model, "Reply with the single word ok.", cwd,
-                               task_dir=task_dir, transport="file", harness=harness)
+                               task_dir=task_dir, transport="file", harness=harness, effort=effort)
         r = E.run_tool(inv["argv"], E.worker_env(base), timeout, cwd=cwd)
     if r["timed_out"]:
         return {"status": UNKNOWN}
@@ -136,11 +136,98 @@ def auth_lines(probes):
     return out
 
 
+# ---- named routing profile: one cheap call per distinct (harness, model) ------------------------
+
+CODEX_LOGIN_OK = "Logged in using ChatGPT"
+
+
+def _selection(root):
+    """The selected named routing profile, or None (the default path, and always under zf1-annot)."""
+    return None if profile.active_profile() else models.selection(root)
+
+
+def profile_rows(sel):
+    """[(role label, row)] of every routed role: orchestrate, code, review, review-fallback-<n>."""
+    t = sel["table"]
+    rows = [(r, t["roles"][r]) for r in ("orchestrate", "code", "review")]
+    return rows + [("review-fallback-%d" % n, row) for n, row in enumerate(t["review_fallback"], 1)]
+
+
+def _codex_login(base, timeout):
+    env = E.worker_env(base, extras=E.codex_extras(base))
+    r = E.run_tool(["codex", "--no-daemon", "login", "status"], env, timeout)
+    out = "%s\n%s" % (r["stdout"], r["stderr"])
+    return r["rc"] == 0 and CODEX_LOGIN_OK in [l.strip() for l in out.splitlines()]
+
+
+def _profile_call(row, base, timeout):
+    """One cheap call through the row's harness; {"status", "classification"} (status ok, failed or unknown)."""
+    from . import review as R
+    h, model, effort = row["harness"], row["model"], row.get("effort")
+    if h == "codex":
+        with tempfile.TemporaryDirectory(prefix="ovr-probe-") as cwd, \
+                tempfile.TemporaryDirectory(prefix="ovr-task-") as task_dir:
+            inv = adapters.prepare_codex("reviewer", model, effort, "Reply with the single word ok.", cwd, None,
+                                         task_dir=task_dir)
+            r = E.run_tool(inv["argv"], E.worker_env(base, extras=E.codex_extras(base)),
+                           timeout, cwd=cwd, stdin=inv["stdin"])
+        if r["timed_out"]:
+            return {"status": UNKNOWN, "classification": UNKNOWN}
+        res = adapters.parse_result(adapters.CODEX_FAMILY, r["rc"], r["stdout"], r["stderr"], harness="codex")
+        return {"status": "ok" if res["ok"] else "failed", "classification": res["classification"]}
+    out = _run_auth(R._route_family(row), h, model, base, timeout, effort=effort if h == "claude" else None)
+    return {"status": out["status"], "classification": out.get("classification")}
+
+
+def profile_probe(sel, base, timeout=PROBE_TIMEOUT):
+    """{role: {harness, model, status, class}} for the code, review and review-fallback roles.
+
+    Each distinct (harness, model) is called once; codex first needs a ChatGPT login (else AUTH, no call)."""
+    cache, login = {}, []
+    out = {}
+    for role, row in profile_rows(sel):
+        if role == "orchestrate":
+            continue  # the supervisor never launches it
+        key = (row["harness"], row["model"], row.get("effort"))
+        if key not in cache:
+            if row["harness"] == "codex":
+                if not login:
+                    login.append(_codex_login(base, timeout))
+                cache[key] = (_profile_call(row, base, timeout) if login[0]
+                              else {"status": "failed", "classification": adapters.AUTH})
+            else:
+                cache[key] = _profile_call(row, base, timeout)
+        res = cache[key]
+        out[role] = {"harness": row["harness"], "model": row["model"], "status": res["status"],
+                     "class": res["classification"]}
+    return out
+
+
+def profile_auth_lines(sel, probe):
+    """The lines printed for `survey --probe-auth` under a profile: orchestrate recorded, then one per distinct probe."""
+    lines, seen = [], set()
+    for role, row in profile_rows(sel):
+        if role == "orchestrate":
+            lines.append("orchestrate %s via %s: recorded, not launched" % (row["model"], row["harness"]))
+            continue
+        key = (row["harness"], row["model"], row.get("effort"))
+        if key in seen:
+            continue
+        seen.add(key)
+        e = probe[role]
+        lines.append("auth %s via %s (%s): %s" % (role, row["harness"], row["model"], "ok" if e["status"] == "ok"
+                     else "failed (%s)" % (e["class"] if e["status"] != UNKNOWN else UNKNOWN)))
+    return lines
+
+
 def collect(root, base=None, probe_auth=False, timeout=QUERY_TIMEOUT):
     active = profile.active_profile()
     if active and probe_auth:
         raise ValueError("profile auth preflight requires an explicit agy role")
+    sel = _selection(root)
     tool_names = PROFILE_TOOLS if active else TOOLS
+    if sel is not None and any(r["harness"] == "codex" for _, r in profile_rows(sel)):
+        tool_names = tool_names + ("codex",)  # only a profile that uses codex looks for it
     base = dict(os.environ if base is None else base)
     senv = E.supervisor_env(base)
     slurm_off = E.slurm_disabled(base)
@@ -183,6 +270,8 @@ def collect(root, base=None, probe_auth=False, timeout=QUERY_TIMEOUT):
     }
     if active:
         survey["profile"] = active
+    elif probe_auth and sel is not None:
+        survey["auth_probe"] = {"profile": profile_probe(sel, base)}
     elif probe_auth:
         rm = models.load_valid(root)
         survey["auth_probe"] = _auth_probes(found, base, PROBE_TIMEOUT, rm)
@@ -259,11 +348,59 @@ def run_survey(args):
     for w in s["warnings"]:
         sys.stderr.write("warning: %s\n" % w)
     print("slurm usable: %s" % s["slurm"]["usable"])
-    print("tools found: %s" % ", ".join(t for t in TOOLS if s["tools"][t]["found"]))
+    print("tools found: %s" % ", ".join(t for t in TOOLS + (("codex",) if "codex" in s["tools"] else ())
+                                         if s["tools"][t]["found"]))
     print("wrote %s" % _survey_path(root))
+    if args.probe_auth and "profile" in s.get("auth_probe", {}):
+        for line in profile_auth_lines(_selection(root), s["auth_probe"]["profile"]):
+            print(line)
     if "claude_via_agy" in s.get("auth_probe", {}) and args.probe_auth:
         for line in auth_lines(s["auth_probe"]):
             print(line)
+    return 0
+
+
+def _codex_transport(path, env):
+    """codex's transport without a model call, from `codex exec --help`: the prompt is read from stdin when
+    `-` is given; `schema` is True only if the help names a `--json-schema` flag (codex has `--output-schema`)."""
+    r = E.run_tool([path, "exec", "--help"], env, QUERY_TIMEOUT)
+    text = r["stdout"] if r["rc"] == 0 else ""
+    return {"stdin": "stdin" in text, "schema": "--json-schema" in text}
+
+
+def _probe_transport_named(root, sel, base):
+    """probe-transport under a named routing profile: one entry per harness the profile routes to."""
+    survey = _existing(root)
+    tools = survey["tools"] if isinstance(survey.get("tools"), dict) else {}
+    transport = survey["transport"] if isinstance(survey.get("transport"), dict) else {}
+    rows = [r for role, r in profile_rows(sel) if role != "orchestrate"]
+    senv, wenv = E.supervisor_env(base), E.worker_env(base)
+    done = []
+    for h in ("codex", "agy", "claude"):
+        mine = [r for r in rows if r["harness"] == h]
+        if not mine:
+            continue
+        path = E.resolve_exe(h, base.get("PATH", ""))
+        key = {"codex": "codex", "agy": "google", "claude": "claude"}[h]
+        if not path:
+            transport[key] = {"stdin": None, "schema": None, "note": "cli not found"}
+            done.append(key)
+            continue
+        ver = _version(path, senv, QUERY_TIMEOUT)
+        tools[h] = {"found": True, "path": path, "version": ver}
+        if h == "codex":
+            res = _codex_transport(path, wenv)
+        else:
+            row = next((r for r in mine if r["model"].startswith("gemini-")), mine[0]) if h == "agy" else mine[0]
+            with tempfile.TemporaryDirectory(prefix="ovr-probe-") as cwd:
+                res = adapters.probe_transport("google" if h == "agy" and row["model"].startswith("gemini-")
+                                               else "claude", cwd, wenv, row["model"], PROBE_TIMEOUT, harness=h)
+        transport[key] = dict(res, path=path, version=ver)
+        done.append(key)
+    survey["tools"], survey["transport"] = tools, transport
+    _write(root, survey, "probe-transport")
+    for key in done:
+        print("%s: stdin=%s schema=%s" % (key, transport[key]["stdin"], transport[key]["schema"]))
     return 0
 
 
@@ -281,6 +418,10 @@ def run_probe_transport(args):
     if role is not None:
         raise ValueError("--role is only supported when a routing profile is active")
     base = dict(os.environ)
+    sel = _selection(root)
+    if sel is not None:
+        with store.ProjectLock(root, "probe-transport"):
+            return _probe_transport_named(root, sel, base)
     with store.ProjectLock(root, "probe-transport"):
         survey = _existing(root)
         rm = models.load_valid(root)

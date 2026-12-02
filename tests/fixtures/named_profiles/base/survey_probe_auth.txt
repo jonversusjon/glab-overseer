@@ -1,0 +1,5 @@
+{
+  "rc": 0,
+  "stderr": "",
+  "stdout": "slurm usable: False\ntools found: claude, agy, gh, git, sbatch, squeue, scontrol, sacct, sinfo\nwrote <TMP>/project/.overseer/survey.json\nauth claude via agy (claude-opus-5-5-high): ok\nauth claude via claude CLI (haiku): ok\nauth google via agy (gemini-4-hydrogen-high): ok\n"
+}

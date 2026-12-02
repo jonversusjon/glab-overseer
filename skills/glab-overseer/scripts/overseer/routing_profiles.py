@@ -5,6 +5,7 @@ This is a separate mechanism from the zf1-annot code profile (`profile.py`) and 
 """
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -320,16 +321,29 @@ def _codex_listing(text):
     return out
 
 
-def listings(env, harnesses, runner=None):
+def _version(argv, wenv, runner):
+    """First line of `<harness> --version`, or None when it cannot be read."""
+    r = runner(argv, wenv, LIST_TIMEOUT)
+    if r["timed_out"] or r["rc"] != 0:
+        return None
+    lines = (r["stdout"].strip() or r["stderr"].strip()).splitlines()
+    return lines[0][:200] if lines else None
+
+
+def listings(env, harnesses, runner=None, meta=None):
     """Live listings for `harnesses`: {'codex': {slug: [efforts]}, 'agy': [ids], 'claude': None}.
 
-    `runner(argv, env, timeout)` returns run_tool's dict; inject a fake in tests."""
+    `runner(argv, env, timeout)` returns run_tool's dict; inject a fake in tests. When `meta` is a dict it
+    receives {harness: {'version', 'sha256'}} (sha256 of the raw listing; both None for claude)."""
     runner = runner or (lambda argv, e, t: E.run_tool(argv, e, t))
-    wenv = E.worker_env(env, extras={k: env[k] for k in ("CODEX_HOME",) if k in env})
+    wenv = E.worker_env(env, extras=E.codex_extras(env))
     out = {}
+    want_meta = meta is not None  # versions cost extra tool calls: only when the caller asked
+    meta = {} if meta is None else meta
     for h in sorted(set(harnesses)):
         if h == "claude":
             out[h] = None
+            meta[h] = {"version": None, "sha256": None}
         elif h == "codex":
             r = runner(["codex", "--no-daemon", "debug", "models", "--bundled"], wenv, LIST_TIMEOUT)
             if r["timed_out"]:
@@ -340,6 +354,9 @@ def listings(env, harnesses, runner=None):
                 out[h] = _codex_listing(r["stdout"])
             except (ValueError, KeyError, TypeError) as e:
                 raise ListingError("codex listing unparseable: %s" % e)
+            meta[h] = {"version": _version(["codex", "--no-daemon", "--version"], wenv, runner)
+                       if want_meta else None,
+                       "sha256": hashlib.sha256(r["stdout"].encode("utf-8")).hexdigest()}
         elif h == "agy":
             err = None
             for _ in range(models.LIST_ATTEMPTS):
@@ -351,6 +368,8 @@ def listings(env, harnesses, runner=None):
                 else:
                     try:
                         out[h] = [i for i, _ in models.parse_listing(r["stdout"])]
+                        meta[h] = {"version": _version(["agy", "--version"], wenv, runner) if want_meta else None,
+                                   "sha256": hashlib.sha256(r["stdout"].encode("utf-8")).hexdigest()}
                         err = None
                         break
                     except models.ModelError as e:
@@ -485,4 +504,49 @@ def format_table(resolved):
             if row["family"] == code:
                 lines.append("WARNING: same-family review (%s) allowed by profile %s" % (code, resolved["name"]))
                 break
+    return lines
+
+
+# ---- selection ------------------------------------------------------------------------------
+
+def relative_path(prof):
+    """The path recorded in models.json: repository-relative for a shipped file, project-relative otherwise."""
+    name = Path(prof.path).name
+    return ("skills/glab-overseer/profiles/" if prof.source == "shipped" else ".overseer/profiles/") + name
+
+
+def load_validated(root, name, env=None, runner=None, shipped_dir=None):
+    """Find, load and live-validate profile `name`. Returns (profile, lists, meta).
+
+    Raises ProfileError (every '<path>:<line>: <message>') or ListingError; nothing is written."""
+    path, source = find(name, root, shipped_dir)
+    prof = load(path, source)
+    meta = {}
+    lists = listings(os.environ if env is None else env, harnesses_used(prof), runner, meta)
+    errs = validate(prof, lists)
+    if errs:
+        raise ProfileError(errs)
+    return prof, lists, meta
+
+
+def selection_record(prof, meta, now):
+    resolved = resolved_table(prof)
+    return {"name": prof.name, "source": prof.source, "path": relative_path(prof),
+            "file_sha256": file_sha256(prof.path), "table": resolved,
+            "table_digest": table_digest(resolved),
+            "allow_same_family_review": resolved["allow_same_family_review"],
+            "validated_at": now, "listings": {h: dict(m) for h, m in sorted(meta.items())}}
+
+
+def selection_file(root, sel):
+    """The profile file a stored selection names: the shipped directory or the project's own."""
+    base = SHIPPED_DIR if sel["source"] == "shipped" else Path(root) / ".overseer" / "profiles"
+    return base / (sel["name"] + ".json")
+
+
+def selection_lines(sel):
+    """The display block of a stored selection: the table, then how validation was done."""
+    lines = format_table(sel["table"])
+    if any(r["harness"] == "claude" for r in list(sel["table"]["roles"].values()) + sel["table"]["review_fallback"]):
+        lines.append(CLAUDE_NOTE)
     return lines

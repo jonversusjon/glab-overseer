@@ -121,3 +121,37 @@ case "$1" in --version) echo "agy 0.0"; exit 0;; esac
 cat '%(payload)s'
 exit %(rc)d
 """ % {"log": log, "payload": payload_path, "rc": rc}
+
+
+# ---- fake codex for the named routing profile tests ---------------------------
+
+NAMED_FIXTURES = os.path.join(REPO, "tests", "fixtures", "named_profiles")
+
+
+def install_fake_codex(shims_dir, state_dir, mode="ok"):
+    """Put a `codex` wrapper in `shims_dir` that runs fixtures/named_profiles/fake_codex.py with `state_dir`.
+
+    `state_dir` receives the mode file, the bundled catalog and (as the fake runs) calls.jsonl."""
+    os.makedirs(state_dir, exist_ok=True)
+    shutil.copy(os.path.join(NAMED_FIXTURES, "codex_models.json"), os.path.join(state_dir, "catalog.json"))
+    shutil.copy(os.path.join(NAMED_FIXTURES, "codex_exec_help.txt"), os.path.join(state_dir, "help.txt"))
+    set_fake_codex_mode(state_dir, mode)
+    path = os.path.join(shims_dir, "codex")
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\nFAKE_CODEX_STATE='%s' exec '%s' '%s' \"$@\"\n"
+                % (state_dir, sys.executable, os.path.join(NAMED_FIXTURES, "fake_codex.py")))
+    os.chmod(path, 0o755)
+    return path
+
+
+def set_fake_codex_mode(state_dir, mode):
+    with open(os.path.join(state_dir, "mode"), "w") as f:
+        f.write(mode)
+
+
+def fake_codex_calls(state_dir):
+    try:
+        with open(os.path.join(state_dir, "calls.jsonl")) as f:
+            return [json.loads(line) for line in f]
+    except FileNotFoundError:
+        return []

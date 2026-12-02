@@ -21,7 +21,7 @@ import socket
 import sys
 import tempfile
 
-from . import adapters, approval, env as E, execution as X, judge as J, models, paths, profile_review, store, workspace as W
+from . import adapters, approval, env as E, execution as X, judge as J, models, paths, profile, profile_review, store, workspace as W
 
 DEFAULT_TIMEOUT = 900.0
 MAX_INPUT = 150000
@@ -175,14 +175,32 @@ def _earlier(rounds):
     return out
 
 
+def _route_family(row):
+    """The adapter family of a profile row: codex is openai; agy serves a gemini model as google, else claude."""
+    if row["harness"] == "codex":
+        return adapters.CODEX_FAMILY
+    if row["harness"] == "claude":
+        return "claude"
+    return "google" if row["model"].startswith("gemini-") else "claude"
+
+
 def author_sessions(root, plan_id, unit_id, n, family):
-    """Session ids found in the stdout of the attempt's author and fixer invocations."""
+    """Session ids found in the stdout of the attempt's author and fixer invocations.
+
+    An invocation launched under a named routing profile records its route, which names its parser; with
+    no route `family` (the host family) does, and None then means there is nothing to parse."""
     out = set()
     for i in X.iter_invocations(root, plan_id, unit_id):
         if i["attempt"] == n and i["kind"] in ("author", "fixer"):
+            route = (X._load(os.path.join(i["path"], "intent.json")) or {}).get("route")
+            fam, harness = family, None
+            if isinstance(route, dict) and route.get("harness") in adapters.HARNESSES and isinstance(route.get("model"), str):
+                fam, harness = _route_family(route), route["harness"]
+            if fam is None:
+                continue
             try:
                 with open(os.path.join(i["path"], "stdout.log"), encoding="utf-8", errors="replace") as f:
-                    sid = adapters.parse_result(family, 0, f.read(), "")["session_id"]
+                    sid = adapters.parse_result(fam, 0, f.read(), "", harness=harness)["session_id"]
             except OSError:
                 continue
             if sid:
@@ -206,16 +224,21 @@ def _next_call_dir(rdir):
     return max(nums or [0]) + 1
 
 
-def _call(root, rdir, rd, wt, purpose, family, model, task, survey, timeout, sids_fn, harness=None):
+def _call(root, rdir, rd, wt, purpose, family, model, task, survey, timeout, sids_fn, harness=None,
+          effort=None, profile=None):
     """One reviewer call: intent recorded before it runs, result after. Returns the call record.
 
-    `harness` is the CLI that runs the model; it defaults to the family's own binary."""
+    `harness` is the CLI that runs the model; it defaults to the family's own binary. `profile`
+    ({"name", "index"}) marks a call made under a named routing profile: the record then carries the profile,
+    the chain index and the effort, and an unavailable model is classified MODEL_UNAVAILABLE."""
     harness = adapters.BINARY[family] if harness is None else harness
     seq = _next_call_dir(rdir)
     cdir = os.path.join(rdir, "c%d" % seq)
     os.mkdir(cdir)
     call = {"seq": seq, "purpose": purpose, "family": family, "harness": harness, "model": model,
             "dir": "c%d" % seq, "state": "started", "classification": None, "session_id": None, "reason": None}
+    if profile:
+        call.update(routing_profile=profile["name"], chain_index=profile["index"], effort=effort)
     sroot = os.path.join(os.path.dirname(os.path.dirname(rdir)), "scratch")
     os.makedirs(sroot, exist_ok=True)
     scratch = tempfile.mkdtemp(prefix="review-", dir=sroot)
@@ -224,8 +247,12 @@ def _call(root, rdir, rd, wt, purpose, family, model, task, survey, timeout, sid
         if os.path.commonpath([rw, rs]) == rw:
             raise ReviewError("scratch directory %s is inside the judged worktree" % scratch)
         try:
-            inv = adapters.prepare(family, "reviewer", model, task, scratch, task_dir=cdir, survey=survey, schema=REVIEW_SCHEMA,
-                                  harness=harness)
+            if harness == "codex":
+                inv = adapters.prepare_codex("reviewer", model, effort, task, scratch, None, task_dir=cdir,
+                                             schema=REVIEW_SCHEMA)
+            else:
+                inv = adapters.prepare(family, "reviewer", model, task, scratch, task_dir=cdir, survey=survey,
+                                       schema=REVIEW_SCHEMA, harness=harness, effort=effort)
         except ValueError as e:
             call.update(state="failed", classification="CONFIG", reason="prepare failed: %s" % e)
             _update_round(root, rdir, lambda r: r["calls"].append(call))
@@ -234,7 +261,8 @@ def _call(root, rdir, rd, wt, purpose, family, model, task, survey, timeout, sid
                                                                  "schema_flag": inv["schema_flag"], "cwd": scratch})
         call["argv"] = inv["argv"]
         _update_round(root, rdir, lambda r: r["calls"].append(dict(call)))
-        r = E.run_tool(inv["argv"], E.worker_env(), timeout, cwd=scratch, stdin=inv["stdin"])
+        renv = E.worker_env(extras=E.codex_extras()) if harness == "codex" else E.worker_env()
+        r = E.run_tool(inv["argv"], renv, timeout, cwd=scratch, stdin=inv["stdin"])
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     for name in ("stdout", "stderr"):
@@ -262,12 +290,87 @@ def _call(root, rdir, rd, wt, purpose, family, model, task, survey, timeout, sid
             call.update(state="ok", classification="OK")
     else:
         call["state"] = "failed"
+        if profile and call["classification"] not in ("QUOTA", "AUTH") and adapters.model_unavailable(r["stdout"], r["stderr"]):
+            call["classification"] = "MODEL_UNAVAILABLE"
     store.write_json_atomic(os.path.join(cdir, "parsed.json"), {"call": call, "result": res, "review": review})
 
     def fin(rd2):
         rd2["calls"][-1] = call
     _update_round(root, rdir, fin)
     return dict(call, review=review)
+
+
+# ---- named routing profile: the review role and its fallback chain -------------------------
+
+ADVANCE = ("QUOTA", "AUTH", "MODEL_UNAVAILABLE")
+
+
+def named_review_route(root):
+    """{"profile", "chain"} of the selected named routing profile, else None (default path and zf1-annot).
+
+    chain[0] is the review role, then each review_fallback entry in order; rows carry the adapter family."""
+    if profile.active_profile() is not None:
+        return None
+    sel = models.selection(root)
+    if sel is None:
+        return None
+    t = sel["table"]
+    chain = [dict(row, family=_route_family(row)) for row in [t["roles"]["review"]] + list(t["review_fallback"])]
+    return {"profile": sel["name"], "chain": chain, "allow_same_family_review": sel["allow_same_family_review"]}
+
+
+def chain_label(index):
+    return "profile_primary" if index == 0 else "profile_fallback_%d" % index
+
+
+def _run_chain(root, plan_id, unit, route, rdir, rd, wt, task, survey, timeout, sids_fn, reuse, cand, R):
+    """Try the review role, then each fallback in a fresh session while the failure is QUOTA, AUTH or an
+    unavailable model. Any other failure ends the round (`review --retry` resumes at the entry that failed).
+    Host-family fallbacks never run under a profile."""
+    chain, name = route["chain"], route["profile"]
+    start = 0
+    if reuse:
+        tried = [c["chain_index"] for c in rd["calls"] if isinstance(c.get("chain_index"), int)]
+        start = tried[-1] if tried else 0
+    i, last_label = start, chain_label(start)
+    exhausted = False
+    while i < len(chain):
+        row = chain[i]
+        purpose = "retry" if reuse and i == start else ("primary" if i == 0 else "profile_fallback_%d" % i)
+        c = _call(root, rdir, rd, wt, purpose, row["family"], row["model"], task, survey, timeout, sids_fn,
+                  row["harness"], effort=row.get("effort"), profile={"name": name, "index": i})
+        rd = _obj(os.path.join(rdir, "round.json"))
+        last_label = chain_label(i)
+        if c["state"] == "ok":
+            store.write_json_atomic(os.path.join(rdir, "review.json"), c["review"])
+            rd = _update_round(root, rdir, lambda r: r.update(
+                state="complete", verdict=c["review"]["verdict"], reviewer_family=c["family"], harness=c["harness"],
+                model=c["model"], profile_label=last_label, chain_index=i))
+            break
+        if c["classification"] in ADVANCE:
+            if i + 1 >= len(chain):
+                exhausted = True
+                last_label = "profile_fallback_exhausted"
+                rd = _update_round(root, rdir, lambda r: r.update(state="failed", profile_label=last_label, chain_index=i))
+                break
+            why = "%s from %s via %s" % (c["classification"], row["model"], row["harness"])
+            rd = _update_round(root, rdir, lambda r: r.update(fallback_reason=why))
+            i += 1
+            continue
+        rd = _update_round(root, rdir, lambda r: r.update(state="failed", profile_label=last_label, chain_index=i))
+        break
+    with store.ProjectLock(root, "review"):
+        store.append_event(root, "review_round_finished", plan_id=plan_id, unit_id=unit["id"], round=R,
+                           state=rd["state"], verdict=rd["verdict"], candidate=cand, routing_profile=name,
+                           profile_label=last_label, same_family_fallback=False, cli_fallback=False)
+    last_call = rd["calls"][-1]
+    return {"round": R, "state": rd["state"], "verdict": rd["verdict"], "candidate": cand,
+            "reviewer_family": last_call["family"], "model": last_call["model"], "harness": last_call["harness"],
+            "effort": last_call.get("effort"), "session_id": last_call["session_id"],
+            "same_family_fallback": False, "cli_fallback": False, "routing_profile": name,
+            "chain_index": last_call.get("chain_index"), "profile_label": last_label,
+            "findings": len(_obj(os.path.join(rdir, "review.json"))["findings"]) if rd["state"] == "complete" else None,
+            "reason": None if rd["state"] == "complete" else last_call.get("reason") or last_call.get("classification")}
 
 
 @contextlib.contextmanager
@@ -322,19 +425,25 @@ def _run_review(root, plan_id, unit, retry, timeout, max_chars):
         plan = approval.effective_plan(root, plan_id)
         j, n, adir, wt = _current(root, plan_id, unit)
         cand = j["candidate"]
-        cache = models.load_valid(root)
-        if cache is None:
-            raise ReviewError("models.json is missing or malformed; run `overseer.py models --host claude|google`")
-        host = cache["host"]
-        other = [f for f in models.FAMILIES if f != host][0]
-        roles = models.roles_for(cache, other)
-        if roles is None:
-            raise ReviewError("the reviewer family %s is unavailable in models.json (%s)" % (other, cache["choices"][other].get("reason")))
-        # Only a Claude reviewer served through agy (google host) has a harness other than its binary.
-        primary_harness = adapters.BINARY[other]
-        if other == "claude" and roles.get("review_harness") == "agy" and host == "google":
-            primary_harness = "agy"
-        cli_model = roles.get("review_cli") if isinstance(roles.get("review_cli"), str) and roles.get("review_cli") else None
+        route = named_review_route(root)
+        if route is not None:  # a named routing profile: its review role, then its own fallback chain
+            cache, host, cli_model = None, None, None
+            first = route["chain"][0]
+            other, roles, primary_harness = first["family"], {"review": first["model"]}, first["harness"]
+        else:
+            cache = models.load_valid(root)
+            if cache is None:
+                raise ReviewError("models.json is missing or malformed; run `overseer.py models --host claude|google`")
+            host = cache["host"]
+            other = [f for f in models.FAMILIES if f != host][0]
+            roles = models.roles_for(cache, other)
+            if roles is None:
+                raise ReviewError("the reviewer family %s is unavailable in models.json (%s)" % (other, cache["choices"][other].get("reason")))
+            # Only a Claude reviewer served through agy (google host) has a harness other than its binary.
+            primary_harness = adapters.BINARY[other]
+            if other == "claude" and roles.get("review_harness") == "agy" and host == "google":
+                primary_harness = "agy"
+            cli_model = roles.get("review_cli") if isinstance(roles.get("review_cli"), str) and roles.get("review_cli") else None
         rounds = _rounds(adir)
         for R0, rdir0, rd0 in rounds:  # persist orphaned round directories as aborted records
             if not os.path.exists(os.path.join(rdir0, "round.json")):
@@ -373,6 +482,8 @@ def _run_review(root, plan_id, unit, retry, timeout, max_chars):
                   "model": roles["review"], "harness": primary_harness, "time": store.utc_now(),
                   "state": "started", "retried": False, "same_family_fallback": False, "cli_fallback": False,
                   "calls": [], "verdict": None}
+            if route is not None:
+                rd.update(routing_profile=route["profile"], profile_label=None)
             store.write_json_atomic(os.path.join(rdir, "round.json"), rd)
             st = approval.load_unit_state(root, plan_id, unit["id"])
             st["counters"]["review_rounds"] = R
@@ -390,6 +501,8 @@ def _run_review(root, plan_id, unit, retry, timeout, max_chars):
         sids_fn = lambda: author_sessions(root, plan_id, unit["id"], n, host)
         survey = W._survey(root)
     task = INSTRUCTIONS + text
+    if route is not None:
+        return _run_chain(root, plan_id, unit, route, rdir, rd, wt, task, survey, timeout, sids_fn, bool(reuse), cand, R)
     plans = [("retry" if reuse else "primary", other, roles["review"], primary_harness)]
     while plans:
         purpose, fam, model, harness = plans.pop(0)

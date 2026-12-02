@@ -1,0 +1,5 @@
+{
+  "rc": 0,
+  "stderr": "",
+  "stdout": "host: claude (resolved <TIME>)\nclaude: plan=opus, code=sonnet, review=haiku\ngoogle: plan=gemini-9-argon-high, code=gemini-9-argon-high, review=gemini-9-hydrogen-high\n"
+}

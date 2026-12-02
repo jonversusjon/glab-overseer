@@ -1,0 +1,5 @@
+{
+  "rc": 0,
+  "stderr": "",
+  "stdout": "plan: demo\nissue: Add alpha\nissues: 1\ndigest: 0718b6d345d37206f111ae0036e5724558da696041c4d3d4a71e10b8d60e581e\nstatus: approved\n"
+}

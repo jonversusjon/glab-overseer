@@ -115,6 +115,8 @@ A plan is one JSON object. The orchestrator writes it for you; this is what it c
 
 `claims` are what the reviewer checks. `outputs` are files that must exist (with optional size, digest or validator command). Plans carry no model names: the host decides the models. Full format, caps and a complete example: `skills/glab-overseer/references/plan-format.md`.
 
+Named routing profiles (an opt-in model, harness and effort per role; the default path is unchanged): `skills/glab-overseer/references/routing-profiles.md`.
+
 ## What the orchestrator does alone, and when it stops
 
 After your one approval the orchestrator may dispatch, retry within the caps, split a unit into narrower ones inside the approved scope, rule on review findings, push branches, open pull requests and merge them into the target branch. It records its reasoning with each decision.
@@ -186,7 +188,7 @@ If an LLM API-key variable (`ANTHROPIC_API_KEY` and similar) is set in your envi
 
 ```
 skills/glab-overseer/SKILL.md          what the orchestrator reads: front door, loop, authority, stops
-skills/glab-overseer/references/       plan format, operating loop, backends, review, install
+skills/glab-overseer/references/       plan format, operating loop, backends, review, install, routing profiles
 skills/glab-overseer/scripts/          overseer.py and its standard-library modules
 install.sh                             installer for both skill roots
 tests/                                 unit tests; external CLIs are replaced by shims on PATH

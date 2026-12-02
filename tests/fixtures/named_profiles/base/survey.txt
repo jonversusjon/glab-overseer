@@ -1,0 +1,5 @@
+{
+  "rc": 0,
+  "stderr": "",
+  "stdout": "slurm usable: False\ntools found: claude, agy, gh, git, sbatch, squeue, scontrol, sacct, sinfo\nwrote <TMP>/project/.overseer/survey.json\n"
+}
