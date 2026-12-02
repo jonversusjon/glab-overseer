@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "name": "astra-sol-neon",
+  "description": "Astra orchestrates, Sol writes, Neon reviews",
+  "roles": {
+    "orchestrate": {"harness": "codex", "model": "gpt-6.2-astra", "effort": "high"},
+    "code": {"harness": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+    "review": {"harness": "agy", "model": "gemini-4-neon-high"}
+  },
+  "review_fallback": [
+    {"harness": "agy", "model": "claude-sonnet-5-5-high"},
+    {"harness": "claude", "model": "claude-sonnet-5-5", "effort": "high"}
+  ],
+  "allow_same_family_review": false
+}
