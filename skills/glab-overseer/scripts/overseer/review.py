@@ -152,6 +152,44 @@ def _diff_base(adir, j):
     return b if isinstance(b, str) and b else j["base"]
 
 
+def review_diff(wt, base, cand):
+    """The diff the reviewer reads: text files in full, each binary file as one stub line.
+
+    A file is binary when either side's content has a NUL byte in its first 8000 bytes (git's own test),
+    judged on the bytes and never on git attributes, so a `-diff` or `binary` attribute cannot hide a
+    text change from review. A binary file is never sent as bytes: the stub names its path and change,
+    its byte size at the base and at the candidate, and its SHA-256 at the candidate. Text files keep
+    the exact `--text` diff the reviewer always read.
+    """
+    paths = W.zsplit(W.git(wt, "diff", "--name-only", "-z", "--no-renames", base, cand, raw=True)["stdout"])
+    blobs, text_paths, binary_paths = {}, [], []
+    for p in paths:
+        sides = []
+        for rev in (base, cand):
+            r = W.git(wt, "cat-file", "blob", "%s:%s" % (rev, p), raw=True, ok=(0, 128))
+            sides.append(r["stdout"] if r["rc"] == 0 else None)
+        blobs[p] = sides
+        is_bin = any(b is not None and b"\0" in b[:8000] for b in sides)
+        (binary_paths if is_bin else text_paths).append(p)
+    out = ""
+    if text_paths:
+        out = W.git(wt, "diff", "--text", "--no-ext-diff", "--no-textconv", "--no-color", base, cand, "--",
+                    *[":(literal)" + p for p in text_paths])["stdout"]
+    stubs = []
+    for p in binary_paths:
+        old, new_ = blobs[p]
+        sizes = [None if old is None else len(old), None if new_ is None else len(new_)]
+        digest = None if new_ is None else hashlib.sha256(new_).hexdigest()
+        change = "added" if sizes[0] is None else ("deleted" if sizes[1] is None else "modified")
+        stubs.append("Binary file %s: %s; bytes at base %s, at candidate %s; sha256 at candidate %s"
+                     % (p, change, "absent" if sizes[0] is None else sizes[0],
+                        "absent" if sizes[1] is None else sizes[1], digest or "absent"))
+    if stubs:
+        out = out.rstrip("\n") + ("\n" if out.strip() else "") + "\n".join(
+            ["# Non-text files (content not shown; the orchestrator inspects them)"] + stubs) + "\n"
+    return out
+
+
 def build_input(unit, j, diff, earlier):
     lines = ["# Review input: %s" % unit["title"], "", "## Claims"] + ["- %s" % c for c in unit["claims"]]
     lines += ["- %s" % COUNTER_CLAIM, "", "## Test command", "`%s`" % unit["test_command"],
@@ -469,7 +507,7 @@ def _run_review(root, plan_id, unit, retry, timeout, max_chars):
             if R > _cap(plan):
                 raise ReviewError("review rounds are capped at %d; the orchestrator rules alone with "
                                   "`dispositions %s --orchestrator-decision TEXT`" % (_cap(plan), unit["id"]))
-            diff = W.git(wt, "diff", "--text", "--no-ext-diff", "--no-textconv", "--no-color", _diff_base(adir, j), cand)["stdout"]
+            diff = review_diff(wt, _diff_base(adir, j), cand)
             text = build_input(unit, j, diff, _earlier(rounds))
             if len(text) > max_chars:
                 raise ReviewError("review input is %d characters, above the limit %d; it is not truncated. Split the unit "
